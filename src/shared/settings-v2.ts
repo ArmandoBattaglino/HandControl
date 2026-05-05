@@ -313,23 +313,14 @@ export function migrateSettings(input: unknown): SettingsV2 {
   // Already v2: round-trip through the schema so any newly-added defaults
   // backfill (forward compat across patch releases of v0.2.x).
   if (obj['schemaVersion'] === 2) {
-    // BUG-01 patch migration: users running v0.2.0 had the OLD defaults
-    // for mouseDetect.settleMs (50) and mouseDetect.handModeThresholdPx (30)
-    // baked into their persisted JSON because zod parses defaults at write
-    // time. To get the fix without forcing a schemaVersion bump, we detect
-    // the legacy defaults and lift them to the new defaults. Any user who
-    // explicitly set a different value (e.g. 80, 25) is preserved — only
-    // the exact pair (50, 30) is treated as "unmigrated default". The new
-    // `requiredStreak` field is filled by the parse step below.
+    // BUG-01 patch migration: lift legacy mouseDetect defaults.
     const md = obj['mouseDetect'];
     if (md !== null && typeof md === 'object') {
       const m = md as Record<string, unknown>;
       if (m['settleMs'] === 50) m['settleMs'] = 200;
-      // round 5: lift legacy 30 px AND legacy 50 px to the new 80 px default.
       if (m['handModeThresholdPx'] === 30 || m['handModeThresholdPx'] === 50) {
         m['handModeThresholdPx'] = 80;
       }
-      // round 5: lift legacy streak 3 and 5 to the new 8 default.
       if (m['requiredStreak'] === 3 || m['requiredStreak'] === 5) {
         m['requiredStreak'] = 8;
       }
