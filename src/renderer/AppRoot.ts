@@ -421,6 +421,18 @@ export async function bootstrap(): Promise<BootHandle> {
     currentFsmState = state;
     refreshIndicator();
 
+    // BUG-03 Round 8g: keep IntentEmitter.mode in lockstep with the
+    // main FSM so the toggle path can never desync. Without this, a
+    // main-side exit from DICTATING (Esc panic, transcribe failure
+    // forceIdle, MOUSE→HAND reclaim) leaves the emitter still believing
+    // it's in DICTATING mode — and the next double-fist would be
+    // interpreted as another OFF rather than a fresh ON, or vice versa.
+    if (state === 'DICTATING' && emitter.getMode() !== 'DICTATING') {
+      emitter.setMode('DICTATING');
+    } else if (state !== 'DICTATING' && emitter.getMode() === 'DICTATING') {
+      emitter.setMode('IDLE');
+    }
+
     // DICTATING boundary → start/stop mic capture.
     if (state === 'DICTATING' && previous !== 'DICTATING') {
       overlay.setTranscribing(true);

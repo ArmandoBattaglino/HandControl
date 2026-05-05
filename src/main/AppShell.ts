@@ -1122,6 +1122,30 @@ function createWindow(bridge: IPCBridge): BrowserWindow {
     win.webContents.openDevTools({ mode: 'detach' });
   }
 
+  // BUG-03 Round 8g: forward renderer console messages tagged with our debug
+  // prefixes ([bug01-, bug02-, bug03-]) to the main stdout so dogfood logs
+  // captured from `npm run dev` include the renderer state machine traces.
+  // Privacy: only the message string is forwarded; we don't log every console
+  // call indiscriminately, only the ones explicitly tagged for debug.
+  if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+    win.webContents.on(
+      'console-message',
+      (_event: unknown, level: number, message: string) => {
+        if (typeof message !== 'string') return;
+        if (
+          message.startsWith('[bug01-')
+          || message.startsWith('[bug02-')
+          || message.startsWith('[bug03-')
+        ) {
+          // level 0=verbose, 1=info, 2=warning, 3=error
+          const prefix = level >= 3 ? '[renderer/error]' : level >= 2 ? '[renderer/warn]' : '[renderer]';
+          // eslint-disable-next-line no-console
+          console.info(`${prefix} ${message}`);
+        }
+      },
+    );
+  }
+
   return win;
 }
 

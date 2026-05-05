@@ -130,7 +130,9 @@ const DOUBLE_FIST_MIN_GAP_MS = 50;
 /** After a successful toggle, ignore further fist edges for this long. */
 const DOUBLE_FIST_TOGGLE_COOLDOWN_MS = 1500;
 /** While DICTATING, holding the left fist for ≥ this many ms exits DICTATING. */
-const DICTATING_EXIT_HOLD_MS = 1000;
+const DICTATING_EXIT_HOLD_MS = 600;
+/** While DICTATING, holding the left open_palm for ≥ this many ms also exits. Alt gesture. */
+const DICTATING_OPENPALM_EXIT_MS = 800;
 
 type HoldKey = GestureLabel | 'both_open' | 'left_fist';
 
@@ -237,6 +239,8 @@ export class IntentEmitter {
    * exit immediately after entering by simply holding the fist for 1 s.
    */
   private dictatingFistHoldStart: number | null = null;
+  /** Same idea for left open_palm. Independent so the two timers don't confuse each other. */
+  private dictatingOpenPalmHoldStart: number | null = null;
 
   /** Wall time at which the current DICTATING session started; null when idle.
    *  Reset on every fist-release transition AND on any safety-net STOP. */
@@ -450,12 +454,15 @@ export class IntentEmitter {
       delete this.holdStart.left_fist;
     }
 
-    // BUG-03 Round 8f — long-hold left-fist EXIT from DICTATING.
-    // Independent of the (asymmetric, dogfood-fragile) double-fist exit:
-    // if the user closes the left fist and holds it for ≥ 1 s while in
-    // dictation, exit. Resets to idle on any non-fist frame, so a brief
-    // false-positive fist won't fire it.
+    // BUG-03 Round 8f/8g — long-hold EXIT from DICTATING via two
+    // independent gestures (whichever fires first wins):
+    //   (a) left fist held continuously for ≥ DICTATING_EXIT_HOLD_MS (600 ms).
+    //   (b) left open_palm held continuously for ≥ DICTATING_OPENPALM_EXIT_MS (800 ms).
+    // Both timers reset on any frame where the gesture is NOT held. This
+    // gives the user TWO escapes from a stuck DICTATING state in addition
+    // to the double-pinch reclaim and Esc.
     if (this.mode === 'DICTATING') {
+      // (a) fist hold
       if (leftFist) {
         if (this.dictatingFistHoldStart === null) {
           this.dictatingFistHoldStart = tMs;
@@ -464,17 +471,42 @@ export class IntentEmitter {
               && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
             // eslint-disable-next-line no-console
             console.warn(
-              `[bug03-ptt] long-hold exit fired after ${tMs - this.dictatingFistHoldStart | 0}ms`,
+              `[bug03-ptt] fist-hold exit fired after ${tMs - this.dictatingFistHoldStart | 0}ms`,
             );
           }
           this.dictatingFistHoldStart = null;
+          this.dictatingOpenPalmHoldStart = null;
           this.forceDictateStop('Dettatura disattivata');
+          // After exit, skip the rest of this branch.
+          return;
         }
       } else {
         this.dictatingFistHoldStart = null;
       }
+      // (b) open_palm hold
+      const leftOpenPalm = !!(left && left.label === 'open_palm');
+      if (leftOpenPalm) {
+        if (this.dictatingOpenPalmHoldStart === null) {
+          this.dictatingOpenPalmHoldStart = tMs;
+        } else if (tMs - this.dictatingOpenPalmHoldStart >= DICTATING_OPENPALM_EXIT_MS) {
+          if (typeof window !== 'undefined'
+              && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
+            // eslint-disable-next-line no-console
+            console.warn(
+              `[bug03-ptt] open-palm exit fired after ${tMs - this.dictatingOpenPalmHoldStart | 0}ms`,
+            );
+          }
+          this.dictatingOpenPalmHoldStart = null;
+          this.dictatingFistHoldStart = null;
+          this.forceDictateStop('Dettatura disattivata');
+          return;
+        }
+      } else {
+        this.dictatingOpenPalmHoldStart = null;
+      }
     } else {
       this.dictatingFistHoldStart = null;
+      this.dictatingOpenPalmHoldStart = null;
     }
 
     // Just transitioned INTO DICTATING this frame? Snapshot the right
