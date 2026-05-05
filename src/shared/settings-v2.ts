@@ -230,18 +230,20 @@ export const SettingsV2 = z.object({
   /**
    * Master switch for the PTT dictation feature.
    *
-   * BUG-03 round 7 (2026-05-05): introduced as default-OFF because the
-   * Worker-thread implementation still let STATUS_STACK_BUFFER_OVERRUN
-   * inside whisper.cpp kill the Electron main process.
-   *
-   * BUG-03 round 8 (2026-05-05): re-enabled (default true) after the
-   * refactor to `Electron.utilityProcess.fork()`. The whisper runtime now
-   * lives in a SEPARATE OS process; a native crash there can only kill
-   * the child, the main keeps running. Worst case is a categorised
-   * `transcribe_failed` toast and the next dictation respawns a fresh
-   * utility.
+   * BUG-03 round 7 (2026-05-05): introduced as default-OFF.
+   * BUG-03 round 8 (2026-05-05): re-enabled after UtilityProcess refactor.
+   * BUG-03 round 8k (2026-05-06): RE-DISABLED default. Even after
+   * isolating smart-whisper in a UtilityProcess and a clean
+   * electron-rebuild, every transcribe call (both base AND tiny models)
+   * terminates the utility with STATUS_STACK_BUFFER_OVERRUN on this user's
+   * Windows + Electron 30 setup. The main survives (UtilityProcess does
+   * its job) but transcripts never land. Until smart-whisper is replaced
+   * with a different STT engine — Whisper.cpp via child_process.spawn,
+   * or @xenova/transformers (pure JS/WASM) — dictation produces zero
+   * usable output. Default off so the user doesn't see "transcribe_failed"
+   * toasts on every PTT.
    */
-  dictationEnabled: z.boolean().default(true),
+  dictationEnabled: z.boolean().default(false),
   clickSoundVolume: z.number().min(0).max(1).default(0.3),
   filter: FilterSettings.default({}),
   /** Legacy fallback used by IntentEmitter when calibration is null. */

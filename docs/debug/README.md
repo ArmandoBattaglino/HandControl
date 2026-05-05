@@ -8,7 +8,7 @@ Cartella dedicata ai piani di debug per bug aperti su HandControl. Ogni file `BU
 |-----|------|----------|-------|
 | #1 — Flip spurio HAND→MOUSE durante uso | [BUG-01-spurious-mouse-flip.md](BUG-01-spurious-mouse-flip.md) | Alta | **Temporaneamente risolto · 2026-05-05** |
 | #2 — Mano controlla cursore/click in MOUSE mode | [BUG-02-mouse-mode-gate.md](BUG-02-mouse-mode-gate.md) | Alta (correttezza+sicurezza) | **Temporaneamente risolto · 2026-05-05** |
-| #3 — Crash STT durante dettatura (`STATUS_STACK_BUFFER_OVERRUN`) | [BUG-03-stt-stack-overrun.md](BUG-03-stt-stack-overrun.md) (+ [task plan](BUG-03-task-plan.md)) | Alta (rompe dictation) | **In test (Round 8 — UtilityProcess) · 2026-05-05.** Feature ri-abilitata; in attesa di dogfood. |
+| #3 — Crash STT durante dettatura (`STATUS_STACK_BUFFER_OVERRUN`) | [BUG-03-stt-stack-overrun.md](BUG-03-stt-stack-overrun.md) (+ [task plan](BUG-03-task-plan.md)) | Alta (rompe dictation) | **Bloccato · 2026-05-06.** Smart-whisper incompatibile su Windows+Electron30. Feature di nuovo OFF. Refactor a transformers.js / whisper.cpp via spawn richiesto per chiudere. |
 | Pausa disabilitata (richiesta utente) | — | Modifica temporanea | **Attiva · 2026-05-05** |
 
 ### Stato "Temporaneamente risolto"

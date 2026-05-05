@@ -211,7 +211,50 @@ Aggiorna questa tabella man mano che eseguiamo gli step.
 | 5 — rimozione worker | ✅ done | (pending commit) | `whisper-worker.ts` cancellato. |
 | 6 — dictationEnabled = true | ✅ done | (pending commit) | Default flippato. |
 | 7 — doc update | ✅ done | (pending commit) | Questo file + BUG-03 doc + README. |
-| 8 — verifica e2e | 🟡 dogfood parziale | — | App sopravvive al crash whisper.cpp ✅. Recovery dopo crash ⏳. |
+| 8 — verifica e2e | ❌ **fallita** | — | App sopravvive al crash ✅. **Ma transcribe crasha SEMPRE**, anche con tiny + electron-rebuild pulito. Vedi sezione "Conclusione" in fondo. |
 | 9 — recovery dopo crash | ✅ done | (pending) | `ensureSttReady` consulta `stt.isReady()`; cache invalidata se utility morta. |
 | 10 — mic level meter | ✅ done | (pending) | Barra sotto il banner Dictating, RMS log-mappato. Privacy preservata. |
 | 11 — toggle double-fist | ✅ done | (pending) | DICTATE_START via doppio-fist (entrambe le mani sx). Stop via doppio-fist O doppio-pinch. Cursore frozen by mode_invariant (FSMReducer rifiuta MOVE_CURSOR/CLICK in DICTATING, e in MOUSE rifiuta tutto). |
+| 8k — re-disable feature | ✅ done | (pending) | `dictationEnabled` default → false. La feature è inutilizzabile finché smart-whisper non viene sostituita. |
+
+---
+
+## Conclusione finale (2026-05-06)
+
+**Smart-whisper è incompatibile con questo ambiente** (Windows + Electron 30 + smart-whisper 0.8.1). Ogni `whisper.transcribe()` termina il processo che la chiama con `STATUS_STACK_BUFFER_OVERRUN` (exit 0xC0000409).
+
+Tentativi falliti:
+1. ✗ ABI rebuild (`electron-rebuild -f -w smart-whisper`) — eseguito due volte, anche dopo `rm -rf` del build dir.
+2. ✗ Worker thread con stack 16 MB — i worker_threads sono thread, il crash uccide il main.
+3. ✗ UtilityProcess (process OS isolato) — il MAIN sopravvive, ma il transcribe termina ugualmente l'utility e nessun output viene prodotto.
+4. ✗ Modello `tiny` (~75 MB, buffer più piccoli) — crasha lo stesso, anche con audio < 1 secondo.
+
+Cosa funziona perfettamente:
+- Tutti i gesti gestuali del PTT (entry, exit via fist-hold, open-palm, double-fist, double-pinch).
+- F8 hard-exit.
+- Mic capture + level meter (audio fluisce, rilevato e mostrato).
+- UtilityProcess isolation: il main Electron sopravvive sempre.
+- Privacy invariants intatti.
+
+L'unico anello rotto è la libreria native smart-whisper. **Non è recuperabile con i mezzi disponibili in questo task plan.**
+
+## Piano di follow-up — sostituzione STT engine (BUG-03 successor)
+
+Quando si vorrà riattivare la dettatura, le opzioni in ordine di costo:
+
+### Opzione A — `@xenova/transformers` (whisper-tiny ONNX, pure JS/WASM)
+Pro: zero native binding, gira nel renderer, multi-piattaforma di default.
+Contro: ~4-6 ore di refactor, latenza maggiore (ONNX su CPU JS), bundle size aumenta.
+Stima fattibilità: alta.
+
+### Opzione B — Whisper.cpp via `child_process.spawn` di un binario pre-compilato
+Pro: usa il vero whisper.cpp (qualità migliore di ONNX), processo isolato, niente binding.
+Contro: ~3 ore di refactor, devi distribuire il binario `whisper.exe` (~10 MB extra), platform-specific.
+Stima fattibilità: alta.
+
+### Opzione C — Windows Speech Recognition API nativa (WinRT)
+Pro: zero deps, gira in user-space dell'OS, qualità decente.
+Contro: solo Windows, italiano dipende dal pacchetto lingua installato dall'utente, ~5 ore.
+Stima fattibilità: media (la PRD specifica Windows-only quindi ok).
+
+Raccomandazione: **Opzione B** (whisper.cpp via spawn) come primo tentativo — riusa il modello ggml-tiny.bin già scaricato e l'utente conserva la qualità whisper.
