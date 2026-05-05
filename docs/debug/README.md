@@ -8,7 +8,7 @@ Cartella dedicata ai piani di debug per bug aperti su HandControl. Ogni file `BU
 |-----|------|----------|-------|
 | #1 — Flip spurio HAND→MOUSE durante uso | [BUG-01-spurious-mouse-flip.md](BUG-01-spurious-mouse-flip.md) | Alta | **Temporaneamente risolto · 2026-05-05** |
 | #2 — Mano controlla cursore/click in MOUSE mode | [BUG-02-mouse-mode-gate.md](BUG-02-mouse-mode-gate.md) | Alta (correttezza+sicurezza) | **Temporaneamente risolto · 2026-05-05** |
-| #3 — Crash STT durante dettatura (`STATUS_STACK_BUFFER_OVERRUN`) | [BUG-03-stt-stack-overrun.md](BUG-03-stt-stack-overrun.md) | Alta (rompe dictation) | **In test (Step 4 applicato — Worker thread) · 2026-05-05** |
+| #3 — Crash STT durante dettatura (`STATUS_STACK_BUFFER_OVERRUN`) | [BUG-03-stt-stack-overrun.md](BUG-03-stt-stack-overrun.md) | Alta (rompe dictation) | **Mitigato (feature OFF di default) · 2026-05-05.** Refactor a UtilityProcess pianificato. |
 | Pausa disabilitata (richiesta utente) | — | Modifica temporanea | **Attiva · 2026-05-05** |
 
 ### Stato "Temporaneamente risolto"

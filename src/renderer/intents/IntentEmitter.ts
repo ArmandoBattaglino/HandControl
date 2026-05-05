@@ -180,6 +180,16 @@ export class IntentEmitter {
   /** Active PTT safety config; AppRoot pushes settings updates via setPttSafety. */
   private pttSafety: PttSafetyConfig = { ...DEFAULT_PTT_SAFETY };
 
+  /**
+   * BUG-03 round 7: master switch for the PTT path. When false, the left-fist
+   * gesture is ignored (no DICTATE_START emit). AppRoot pushes the value
+   * from `settings.dictationEnabled` on bootstrap and on every settings:updated
+   * reverse event. Default false — see settings-v2.ts for rationale.
+   */
+  private dictationEnabled = false;
+  /** Set true after the FIRST blocked fist hold so we toast once per session. */
+  private dictationDisabledToastShown = false;
+
   /** Wall time at which the current DICTATING session started; null when idle.
    *  Reset on every fist-release transition AND on any safety-net STOP. */
   private pttStartedAt: number | null = null;
@@ -227,6 +237,27 @@ export class IntentEmitter {
   }
 
   getPttSafety(): PttSafetyConfig { return { ...this.pttSafety }; }
+
+  /**
+   * BUG-03 round 7: enable/disable the PTT path entirely. AppRoot calls
+   * this on boot and on every `settings:updated` event. When false, no
+   * DICTATE_START is emitted regardless of the left fist gesture, and the
+   * user gets a one-time toast explaining the situation.
+   */
+  setDictationEnabled(enabled: boolean): void {
+    if (this.dictationEnabled === enabled) return;
+    this.dictationEnabled = enabled;
+    // Reset the toast latch so re-enable + re-disable surfaces the toast
+    // again on the next blocked fist (rare, but cleaner for the user).
+    this.dictationDisabledToastShown = false;
+    // If we're currently DICTATING and the user just turned the feature
+    // off, force-stop. Belt-and-braces.
+    if (!enabled && this.mode === 'DICTATING') {
+      this.forceDictateStop('Dettatura disattivata');
+    }
+  }
+
+  getDictationEnabled(): boolean { return this.dictationEnabled; }
 
   /**
    * Update the active calibration. AppRoot calls this on bootstrap and on
@@ -489,6 +520,29 @@ export class IntentEmitter {
       if (this.mode !== 'DICTATING'
           && this.pttStartedAt === null
           && tMs - start >= HOLD_THRESHOLDS_MS.PTT_GESTURE) {
+        // BUG-03 round 7: the master switch. When dictation is disabled
+        // (default), the fist gesture is a no-op. Surface a one-time
+        // toast so the user understands why nothing happens.
+        if (!this.dictationEnabled) {
+          if (!this.dictationDisabledToastShown) {
+            this.dictationDisabledToastShown = true;
+            if (typeof this.api.showToast === 'function') {
+              try {
+                this.api.showToast({
+                  level: 'info',
+                  message: 'Dettatura disattivata — attivala da Impostazioni (F2 → Vocale)',
+                  durationMs: 4000,
+                });
+              } catch {
+                // Toast surface failure must not affect the rest of the frame pipeline.
+              }
+            }
+          }
+          // Reset the hold so a continuous fist doesn't keep re-triggering
+          // the toast logic.
+          delete this.holdStart.left_fist;
+          return;
+        }
         if (this.canFire('DICTATE', tMs, COOLDOWNS_MS.DICTATE)) {
           this.cooldown.DICTATE = tMs;
           this.mode = 'DICTATING';

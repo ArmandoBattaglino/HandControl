@@ -170,6 +170,15 @@ export async function bootstrap(): Promise<BootHandle> {
     emitter.setPttSafety(initialPttSafety as Parameters<typeof emitter.setPttSafety>[0]);
   }
 
+  // BUG-03 round 7: master dictation switch. Default is OFF in settings;
+  // setting present only on v2+ so v1 docs simply leave the emitter at its
+  // own internal default (also false).
+  const initialDictationEnabled = (settings as unknown as { dictationEnabled?: unknown })
+    .dictationEnabled;
+  if (typeof initialDictationEnabled === 'boolean') {
+    emitter.setDictationEnabled(initialDictationEnabled);
+  }
+
   // ---- BindingDispatcher (TASK #v2.61, AREA v2-7) ------------------------
   // Renderer-side advisory dispatch for user-rebindable gesture → action
   // mappings. Runs ALONGSIDE IntentEmitter (not a replacement). Wired only
@@ -485,6 +494,11 @@ export async function bootstrap(): Promise<BootHandle> {
     const updatedPtt = (settings as unknown as { pttSafety?: unknown }).pttSafety;
     if (updatedPtt && typeof updatedPtt === 'object') {
       emitter.setPttSafety(updatedPtt as Parameters<typeof emitter.setPttSafety>[0]);
+    }
+    // BUG-03 round 7: propagate dictation master switch on settings updates.
+    const updatedDict = (settings as unknown as { dictationEnabled?: unknown }).dictationEnabled;
+    if (typeof updatedDict === 'boolean') {
+      emitter.setDictationEnabled(updatedDict);
     }
     // TASK #v2.65 — re-resolve active profile so a tray/UI profile switch
     // takes effect within ≤ 1 frame.

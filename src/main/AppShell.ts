@@ -276,6 +276,12 @@ export async function bootstrap(): Promise<void> {
   // bootable even when the native whisper layer is unstable, and avoids
   // paying ~150MB RAM if the user never dictates. The trade-off is a
   // ~100-300ms latency on the first DICTATE_START.
+  // BUG-03 round 5: ensureSttReady is RETRY-FRIENDLY. The cached promise is
+  // only kept when init succeeded — on failure (worker spawn error, model
+  // load error, hash error, etc.) the cache is cleared so the NEXT
+  // dictation can re-attempt. Otherwise a transient failure (e.g. the
+  // very first PTT happening before the worker file finished bundling)
+  // would permanently disable dictation for the whole session.
   let sttInitPromise: Promise<void> | null = null;
   const ensureSttReady = (): Promise<void> => {
     if (!sttInitPromise) {
@@ -284,16 +290,32 @@ export async function bootstrap(): Promise<void> {
         console.error(`[main] STTService.init failed: ${msg}`);
         bridge.emitToast({
           level: 'error',
-          message: 'Motore vocale non disponibile — controlla le Impostazioni',
+          message: 'Motore vocale non disponibile — riprova',
           durationMs: 5000,
         });
+        // CLEAR the cache so the next start() retries init from scratch.
+        sttInitPromise = null;
+        // Re-throw so the .then(() => stt.start()) chain skips start().
+        throw err;
       });
     }
     return sttInitPromise;
   };
   reducer.setSttHandle({
     start: () => {
-      void ensureSttReady().then(() => stt.start());
+      void ensureSttReady().then(
+        () => stt.start(),
+        () => {
+          // BUG-03 round 6: if init fails, the FSMReducer has already
+          // transitioned to DICTATING (it does so synchronously before
+          // calling stt.start()). Without an explicit cleanup, the FSM
+          // stays stuck in DICTATING until the user releases the fist —
+          // and during that window MOVE_CURSOR is rejected by mode_invariant.
+          // Force the reducer back to IDLE so the user keeps cursor control
+          // while the dictation simply fails with a toast.
+          reducer.forceIdle('stt-init-failed');
+        },
+      );
     },
     stop: () => {
       void stt.stop();
@@ -531,10 +553,25 @@ export async function bootstrap(): Promise<void> {
     console.warn(`[AppShell] auto-launch reconcile failed: ${msg}`);
   }
 
-  // 7. ShortcutGuard with onPanic = full quit.
+  // 7. ShortcutGuard.
+  // BUG-03 round 6: Esc is repurposed as a context-aware safety key.
+  //   - If FSM is in DICTATING → only force back to IDLE (escape from a
+  //     stuck dictation without closing the app).
+  //   - If FSM is in any other state → full quit (legacy behavior).
+  // Rationale: a stuck-DICTATING state from a false-positive fist used to
+  // require either a 30-second wait or quitting the app — both bad UX.
   const shortcutGuard = new ShortcutGuard(
     os,
     () => {
+      if (reducer.getState() === 'DICTATING') {
+        reducer.forceIdle('panic-from-dictating');
+        bridge.emitToast({
+          level: 'info',
+          message: 'Dettatura interrotta',
+          durationMs: 2000,
+        });
+        return;
+      }
       // Quit gracefully; before-quit hook will run panicReleaseAll again
       // as a belt-and-braces.
       app.quit();
@@ -683,6 +720,14 @@ export async function bootstrap(): Promise<void> {
         `[bug01-control] ${payload.previous}→${payload.source} reason=${payload.reason} ` +
         `fsm=${currentFsm} winState=${win.isMinimized() ? 'min' : 'shown'}`,
       );
+    }
+    // BUG-02 round 2: on a MOUSE→HAND transition, force the FSM back to
+    // IDLE. If the user was in DICTATING (or any other non-IDLE state)
+    // when the auto-detect flipped to MOUSE, that state would otherwise
+    // persist and block every MOVE_CURSOR by mode_invariant after the
+    // reclaim — exactly the "stessa regressione di prima" symptom.
+    if (payload.previous === 'MOUSE' && payload.source === 'HAND') {
+      reducer.forceIdle(`reclaim-from-${payload.reason}`);
     }
     try {
       win.webContents.send(IPC_EVENT_CHANNELS.CONTROL_SOURCE_CHANGED, payload);

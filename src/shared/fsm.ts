@@ -67,8 +67,15 @@ export const HOLD_THRESHOLDS_MS = {
   DRAG_TRIGGER: 400,
   /** Both hands open held >=1500 ms toggles PAUSED (FR-P-04). */
   PAUSE_GESTURE: 1500,
-  /** Left fist closed >=250 ms triggers DICTATE_START (PTT acquire). */
-  PTT_GESTURE: 250,
+  /**
+   * Left fist closed >=600 ms triggers DICTATE_START (PTT acquire).
+   * BUG-03 round 6 (2026-05-05 dogfood): bumped 250 → 600 ms after a
+   * dogfood report of "went into dictation without me closing my fist".
+   * MediaPipe occasionally classifies a relaxed hand pose as `fist` for
+   * 1-2 frames; 250 ms (~7 frames at 30 fps) was too short to filter
+   * those flickers. 600 ms requires a deliberate hold.
+   */
+  PTT_GESTURE: 600,
   /** Grace period before treating an absent hand as lost (tolerate dropouts). */
   HAND_LOST_GRACE: 500,
 } as const;

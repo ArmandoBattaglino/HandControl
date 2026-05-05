@@ -225,8 +225,8 @@ describe('SettingsV2 — mouseDetect (Blocco 1)', () => {
     // BUG-01: settleMs default bumped 50 → 200, handModeThresholdPx 30 → 50,
     // requiredStreak introduced with default 3.
     expect(s.mouseDetect.settleMs).toBe(200);
-    expect(s.mouseDetect.handModeThresholdPx).toBe(50);
-    expect(s.mouseDetect.requiredStreak).toBe(5);
+    expect(s.mouseDetect.handModeThresholdPx).toBe(80);
+    expect(s.mouseDetect.requiredStreak).toBe(8);
   });
 
   it('rejects movementThresholdPx < 1', () => {
@@ -266,7 +266,7 @@ describe('SettingsV2 — mouseDetect (Blocco 1)', () => {
 describe('SettingsV2 — pttSafety (Blocco 1)', () => {
   it('exposes the documented PTT-safety defaults', () => {
     const s = defaultSettingsV2();
-    expect(s.pttSafety.maxHoldMs).toBe(30000);
+    expect(s.pttSafety.maxHoldMs).toBe(10000); // BUG-03 round 6
     expect(s.pttSafety.handLostGraceMs).toBe(500);
     expect(s.pttSafety.cursorEscapeDeltaPct).toBeCloseTo(0.1);
     expect(s.pttSafety.cursorEscapeWindowMs).toBe(500);
@@ -303,7 +303,7 @@ describe('migrateSettings — fills new Blocco 1 fields with defaults', () => {
     const v2 = migrateSettings(v1);
     expect(v2.mouseDetect.enabled).toBe(true);
     expect(v2.mouseDetect.movementThresholdPx).toBe(5);
-    expect(v2.pttSafety.maxHoldMs).toBe(30000);
+    expect(v2.pttSafety.maxHoldMs).toBe(10000); // BUG-03 round 6
     expect(v2.stateIndicator.showBanner).toBe(true);
     expect(v2.stateIndicator.miniOverlayX).toBe(-1);
   });
@@ -412,8 +412,8 @@ describe('migrateSettings — fills new Blocco 1 fields with defaults', () => {
     };
     const out = migrateSettings(v2WithOldDefaults);
     expect(out.mouseDetect.settleMs).toBe(200);
-    expect(out.mouseDetect.handModeThresholdPx).toBe(50);
-    expect(out.mouseDetect.requiredStreak).toBe(5); // backfilled
+    expect(out.mouseDetect.handModeThresholdPx).toBe(80);
+    expect(out.mouseDetect.requiredStreak).toBe(8); // backfilled
   });
 
   it('BUG-01 patch: custom mouseDetect overrides preserved (not lifted)', () => {
@@ -424,14 +424,14 @@ describe('migrateSettings — fills new Blocco 1 fields with defaults', () => {
         movementThresholdPx: 5,
         pollIntervalMs: 100,
         settleMs: 80,             // custom (not legacy default)
-        handModeThresholdPx: 25,  // custom
-        requiredStreak: 5,        // custom
+        handModeThresholdPx: 25,  // custom (not 30 / 50 legacy defaults)
+        requiredStreak: 7,        // custom (not 3 / 5 legacy defaults)
       },
     };
     const out = migrateSettings(v2WithCustom);
     expect(out.mouseDetect.settleMs).toBe(80);
     expect(out.mouseDetect.handModeThresholdPx).toBe(25);
-    expect(out.mouseDetect.requiredStreak).toBe(5);
+    expect(out.mouseDetect.requiredStreak).toBe(7);
   });
 
   it('BUG-01 patch: only legacy settleMs lifted, custom handModeThresholdPx preserved', () => {

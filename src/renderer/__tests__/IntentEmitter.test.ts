@@ -87,8 +87,9 @@ describe('IntentEmitter — cursor tracking', () => {
   it('emits moveCursor with smoothed coords when right hand is idle', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 22; i++) {
       frames.push([hand('idle', 'Right', { x: 0.5 + i * 0.01, y: 0.5 + i * 0.01 })]);
     }
     drive(e, frames, 1000, 50);
@@ -106,6 +107,7 @@ describe('IntentEmitter — cursor tracking', () => {
   it('mirrors X (1 - filteredX) before moveCursor; Y stays identical', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     // Hold a near-constant landmark x=0.2, y=0.7 for many frames so the
     // OneEuro filter converges (initial output ≈ first sample) and we can
     // assert the emitted X is ≈ 1 - 0.2 = 0.8.
@@ -129,6 +131,7 @@ describe('IntentEmitter — cursor tracking', () => {
     for (const xL of samples) {
       const { api, calls } = makeApi();
       const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
       const frames: ClassifiedHand[][] = [];
       for (let i = 0; i < 25; i++) {
         frames.push([hand('idle', 'Right', { x: xL, y: 0.5 })]);
@@ -151,6 +154,7 @@ describe('IntentEmitter — click', () => {
   it('fires exactly one click(LEFT) on a brief thumb-index pinch', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     // 200ms of pinch held, then release
     const frames: ClassifiedHand[][] = [];
     // 200ms / 33ms ≈ 7 pinch frames (>= CLICK_PINCH 150ms, < DRAG_TRIGGER 400ms)
@@ -171,6 +175,7 @@ describe('IntentEmitter — click', () => {
   it('fires click(RIGHT) on a brief thumb-middle pinch', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
     for (let i = 0; i < 7; i++) {
       frames.push([hand('pinch_thumb_middle', 'Right', { x: 0.4, y: 0.4 })]);
@@ -193,6 +198,7 @@ describe('IntentEmitter — drag', () => {
   it('promotes a long pinch to drag and emits dragStart, moveCursor, dragEnd', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
     // Hold 600ms pinch (well > DRAG_TRIGGER 400ms), with movement
     for (let i = 0; i < 18; i++) {
@@ -221,9 +227,10 @@ describe('IntentEmitter — PTT dictation', () => {
   it('starts dictation when left fist held >250ms; stops on release', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
     // 12 frames of left fist @ 33ms = ~400ms (>= PTT_GESTURE 250ms)
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 22; i++) {
       frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
     }
     // Release
@@ -238,9 +245,11 @@ describe('IntentEmitter — PTT dictation', () => {
   it('suppresses cursor + click while DICTATING', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    // First 10 frames: left fist alone, enters DICTATING
-    for (let i = 0; i < 10; i++) {
+    // BUG-03 round 6: PTT_GESTURE bumped to 600 ms, so we need ≥19 frames
+    // (at 33 ms each) of left fist alone before DICTATING is entered.
+    for (let i = 0; i < 22; i++) {
       frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
     }
     // Now both: left fist + right pinch — should NOT click
@@ -272,6 +281,7 @@ describe('IntentEmitter — pause debounce (minimize-control-fix AC-1)', () => {
   it('AC-1.3 — both hands open for ≥1500ms → pauseToggle fires exactly once', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     // Continuous both-open frames @ 33ms over ~1650ms.
     const frames: ClassifiedHand[][] = [];
     for (let i = 0; i < 50; i++) {
@@ -287,6 +297,7 @@ describe('IntentEmitter — pause debounce (minimize-control-fix AC-1)', () => {
   it('AC-1.4 — single discordant frame inside the hold window resets the streak', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
     // 1000 ms of both-open
     for (let i = 0; i < 30; i++) {
@@ -314,6 +325,7 @@ describe('IntentEmitter — pause debounce (minimize-control-fix AC-1)', () => {
   it('AC-1.4 — both hands NOT open for 5000ms → no pauseToggle', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
     for (let i = 0; i < 150; i++) {
       frames.push([
@@ -330,6 +342,7 @@ describe('IntentEmitter — pause/resume', () => {
   it('pauseToggle on both-hands open held >1500ms; cursor suppressed while paused', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
     // 50 frames @ 33ms = 1650ms (>= PAUSE_GESTURE 1500ms)
     for (let i = 0; i < 50; i++) {
@@ -358,6 +371,7 @@ describe('IntentEmitter — scissors_close shortcut + cooldown', () => {
   it('fires ctrl+c on rising edge and respects 500ms cooldown', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
     // First close pulse
     frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
@@ -377,6 +391,7 @@ describe('IntentEmitter — scissors_close shortcut + cooldown', () => {
   it('fires ctrl+c twice when separated by >= cooldown', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     // First pulse at t=1000
     e.process([hand('idle', 'Right', { x: 0.5, y: 0.5 })], 1000);
     e.process([hand('scissors_close', 'Right', { x: 0.5, y: 0.5 })], 1033);
@@ -400,6 +415,7 @@ describe('IntentEmitter — reset', () => {
   it('clears mode and cooldowns after reset()', () => {
     const { api } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     e.process([hand('idle', 'Right', { x: 0.5, y: 0.5 })], 1000);
     e.reset();
     expect(e.getMode()).toBe('IDLE');
@@ -425,6 +441,7 @@ describe('IntentEmitter — calibration', () => {
   it('null calibration → falls back to mirror-only behavior (regression-protected)', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     expect(e.getCalibration()).toBeNull();
     const frames: ClassifiedHand[][] = [];
     for (let i = 0; i < 25; i++) {
@@ -440,6 +457,7 @@ describe('IntentEmitter — calibration', () => {
   it('center of activeRect maps to (mirrored) screen center', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     e.setCalibration(makeCalibration({ x1: 0.2, y1: 0.2, x2: 0.8, y2: 0.8 }));
     const frames: ClassifiedHand[][] = [];
     for (let i = 0; i < 25; i++) {
@@ -455,6 +473,7 @@ describe('IntentEmitter — calibration', () => {
   it('top-left corner of activeRect maps to (1, 0) on screen', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     e.setCalibration(makeCalibration({ x1: 0.2, y1: 0.2, x2: 0.8, y2: 0.8 }));
     const frames: ClassifiedHand[][] = [];
     for (let i = 0; i < 25; i++) {
@@ -470,6 +489,7 @@ describe('IntentEmitter — calibration', () => {
   it('hand outside activeRect → cursor clamps at screen edge', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     e.setCalibration(makeCalibration({ x1: 0.2, y1: 0.2, x2: 0.8, y2: 0.8 }));
     const frames: ClassifiedHand[][] = [];
     for (let i = 0; i < 25; i++) {
@@ -486,6 +506,7 @@ describe('IntentEmitter — calibration', () => {
   it('setCalibration reflects on next frame (no caching)', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     // Start without calibration → mirror-only.
     let frames: ClassifiedHand[][] = [];
     for (let i = 0; i < 20; i++) {
@@ -513,6 +534,7 @@ describe('IntentEmitter — calibration', () => {
   it('degenerate calibration (zero-width rect) gracefully falls back to mirror-only', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     // x2 < x1 — width below 0.01 → falls back.
     e.setCalibration(makeCalibration({ x1: 0.5, y1: 0.5, x2: 0.5, y2: 0.5 }));
     const frames: ClassifiedHand[][] = [];
@@ -539,6 +561,7 @@ describe('IntentEmitter — Blocco 5 reclaim gesture', () => {
     (api as unknown as { setControlSource: typeof setControlSource }).setControlSource = setControlSource;
     (api as unknown as { showToast: typeof showToast }).showToast = showToast;
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
 
     // Mock the reclaim detector to fire on the second frame.
     const det = e._getReclaimDetector();
@@ -574,6 +597,7 @@ describe('IntentEmitter — Blocco 5 reclaim gesture', () => {
     const { api } = makeApi();
     // No setControlSource on the api stub — the emitter must NOT throw.
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
 
     const det = e._getReclaimDetector();
     det.process = (() => true) as typeof det.process;

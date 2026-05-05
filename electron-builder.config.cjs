@@ -20,6 +20,10 @@ module.exports = {
     'node_modules/smart-whisper/**',
     'dist/renderer/mp/**',
     'whisper-models/**',
+    // BUG-03 (Step 4): the whisper Worker thread entry point must live on
+    // disk — node:worker_threads cannot load a script from inside app.asar.
+    'dist/main/whisper-worker.js',
+    'dist/main/whisper-worker.js.map',
   ],
   win: {
     target: [

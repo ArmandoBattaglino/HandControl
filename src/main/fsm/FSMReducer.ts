@@ -120,6 +120,25 @@ export class FSMReducer implements IntentHandler {
   }
 
   /**
+   * BUG-02 round 2: force the FSM back to IDLE on a MOUSE→HAND reclaim.
+   * Without this, if the user was in DICTATING when MOUSE took over, the
+   * subsequent reclaim would leave the FSM stuck in DICTATING and every
+   * MOVE_CURSOR would be rejected by `mode_invariant`. We don't go through
+   * the dispatch path — this is an authoritative cleanup, not a user act.
+   */
+  forceIdle(reason: string): void {
+    if (this.state !== 'IDLE') {
+      // Best-effort: drop any held drag button before transitioning so we
+      // never strand the OS in a held mouse-button state on reclaim.
+      void this.os.panicReleaseAll();
+      // Stop any in-flight STT recording so the worker doesn't transcribe
+      // a half-buffer that the user can't see the result of.
+      this.stt?.stop();
+      this.transition('IDLE', reason);
+    }
+  }
+
+  /**
    * The single entry point. Returns an `IntentAck` synchronously OR via a
    * promise; never throws. IPCBridge's last-resort firewall would catch any
    * throw and return `mode_invariant`, but the reducer's contract is to
@@ -137,22 +156,30 @@ export class FSMReducer implements IntentHandler {
       return { ok: false, reason: 'paused' };
     }
 
-    // BUG-02 / Policy A (decision 2026-05-05): hard gate in MOUSE mode.
-    // When the user is driving the cursor with a physical pointer, NO hand
-    // gesture produces a side effect — neither cursor moves, nor clicks,
-    // nor shortcuts, nor dictation, nor pause toggles. The ONLY way out of
-    // MOUSE is the double-pinch reclaim, which goes through the
-    // SET_CONTROL_SOURCE RPC and NEVER reaches this reducer.
+    // BUG-02 / Policy A (decision 2026-05-05, refined 2026-05-05 round 2):
+    // hard gate in MOUSE mode. When the user is driving the cursor with a
+    // physical pointer, hand gestures must not actuate the OS. Reclaim goes
+    // through the SET_CONTROL_SOURCE RPC and NEVER reaches this reducer.
     //
-    // Why everything is blocked (not just cursor-moving Intents):
-    //   - Previous design let CLICK pass "as an explicit user act". In
-    //     practice, while in MOUSE the cursor is FROZEN at wherever the
-    //     auto-detect last left it — so a CLICK fires on an arbitrary
-    //     screen pixel, not where the user's hand is pointing. To the user
-    //     this looks like "clicks don't work" (BUG-02 dogfood evidence).
-    //   - PANIC_EXIT (Esc) MUST always pass — it's the global safety hatch.
+    // EXCEPTIONS (intentionally allowed even in MOUSE):
+    //   - PANIC_EXIT — global safety hatch; must always work.
+    //   - DICTATE_STOP — cleanup intent that takes the FSM back to IDLE.
+    //     Blocking it would strand the FSM in DICTATING if the flip-to-MOUSE
+    //     happened mid-dictation, which would in turn block all subsequent
+    //     MOVE_CURSOR by mode_invariant even after the user reclaims HAND.
+    //   - DICTATE_AUDIO_CHUNK — pure buffer push; STTService.pushChunk
+    //     internally drops chunks when not active. Blocking these spams the
+    //     gate ~30 Hz and obscures the log without preventing any side effect.
+    //
+    // Everything else (MOVE_CURSOR, DRAG_*, CLICK, SHORTCUT, DICTATE_START,
+    // PAUSE_TOGGLE) is rejected.
+    const ALLOWED_IN_MOUSE: ReadonlySet<Intent['type']> = new Set([
+      'PANIC_EXIT',
+      'DICTATE_STOP',
+      'DICTATE_AUDIO_CHUNK',
+    ]);
     if (this.controlState && this.controlState.getSource() === 'MOUSE') {
-      if (intent.type !== 'PANIC_EXIT') {
+      if (!ALLOWED_IN_MOUSE.has(intent.type)) {
         if (this.debug) {
           // eslint-disable-next-line no-console
           console.warn(
@@ -175,10 +202,7 @@ export class FSMReducer implements IntentHandler {
         }
         return { ok: false, reason: 'mouse_control_active' };
       }
-      if (this.debug) {
-        // eslint-disable-next-line no-console
-        console.warn(`[bug02-fsm] gate kind=${intent.type} → ALLOWED (panic exception)`);
-      }
+      // Allowed-in-MOUSE intents fall through to normal dispatch.
     }
 
     // Per-Intent cooldown. Only intents listed in COOLDOWNS_MS have one.

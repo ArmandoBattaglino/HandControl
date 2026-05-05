@@ -43,6 +43,7 @@
 import { app } from 'electron';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
+import * as fsSync from 'node:fs';
 import * as crypto from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 
@@ -217,12 +218,19 @@ export class STTService {
       await this.spawnWorker(modelPath);
       this.modelReady = true;
       this.notReadyReason = null;
+      if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+        // eslint-disable-next-line no-console
+        console.info(`[bug03-stt] init OK — worker ready`);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'unknown';
       console.error(`[STTService] worker init failed: ${msg}`);
       this.modelReady = false;
       this.notReadyReason = 'model_load_failed';
       this.emitToast('error', 'Errore di caricamento del motore vocale', 5000);
+      // BUG-03 round 5: re-throw so AppShell's ensureSttReady can clear its
+      // cache and let the next dictation re-attempt init from scratch.
+      throw err;
     }
   }
 
@@ -235,6 +243,19 @@ export class STTService {
    */
   private spawnWorker(modelPath: string): Promise<void> {
     const workerPath = this.resolveWorkerPath();
+    if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+      // eslint-disable-next-line no-console
+      console.info(`[bug03-stt] spawning worker from path=${workerPath}`);
+    }
+    // BUG-03 round 6: pre-flight existence check. If the worker bundle is
+    // missing (esbuild watch hasn't produced it yet, or path resolution is
+    // wrong), fail fast with a clear error instead of letting the Worker
+    // ctor throw the opaque "Cannot find module" message.
+    if (!fsSync.existsSync(workerPath)) {
+      const msg = `worker bundle missing at ${workerPath}`;
+      console.error(`[STTService] ${msg}`);
+      return Promise.reject(new Error(msg));
+    }
     const worker = this.workerFactory(workerPath);
     this.worker = worker;
     this.workerReady = new Promise<void>((resolve, reject) => {
@@ -314,23 +335,29 @@ export class STTService {
    * builds, it lives under `app.asar.unpacked/dist/main/whisper-worker.js`
    * (same asarUnpack rules as MediaPipe assets — Worker thread loads can't
    * read from inside the asar archive).
+   *
+   * IMPORTANT: `process.resourcesPath` is set in BOTH dev and packaged
+   * Electron; in dev it points to `node_modules/electron/dist/resources/`,
+   * which has nothing to do with our app. The correct discriminator is
+   * `app.isPackaged` (false in dev, true in the .exe).
    */
   private resolveWorkerPath(): string {
-    // process.resourcesPath is only set in packaged Electron; in dev, the
-    // worker file is alongside dist/main/index.js (i.e. same dir as this
-    // module's own resolved location).
-    if (process.resourcesPath) {
-      const packaged = path.join(
+    if (app.isPackaged && process.resourcesPath) {
+      return path.join(
         process.resourcesPath,
         'app.asar.unpacked',
         'dist',
         'main',
         'whisper-worker.js',
       );
-      return packaged;
     }
     // Dev: resolve relative to the dist/main/index.js location.
-    return path.join(path.dirname(require.main?.filename ?? process.cwd()), 'whisper-worker.js');
+    // `require.main?.filename` is set by Electron when main is loaded; if
+    // somehow it's not, fall back to process.cwd().
+    const baseDir = require.main?.filename
+      ? path.dirname(require.main.filename)
+      : path.join(process.cwd(), 'dist', 'main');
+    return path.join(baseDir, 'whisper-worker.js');
   }
 
   /** Begin a new dictation — clears any leftover chunks and arms the buffer. */

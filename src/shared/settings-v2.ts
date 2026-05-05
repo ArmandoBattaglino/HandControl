@@ -132,13 +132,12 @@ export const MouseDetectConfig = z.object({
    * is currently HAND, the monitor uses this larger threshold so that small
    * stray OS-cursor jumps (notifications, hover effects, OS smoothing,
    * third-party software like FancyZones / OEM mouse drivers / hover-magnet
-   * utilities) do not spuriously flip control back to MOUSE. When MOUSE is
-   * already the active source, the smaller `movementThresholdPx` applies —
-   * the user expects fine-grained mouse responsiveness in MOUSE mode.
-   * BUG-01: bumped 30 → 50 px. 30 px was below typical snap distances
-   * produced by third-party software the user cannot disable.
+   * utilities) do not spuriously flip control back to MOUSE.
+   * BUG-01 round 5 (2026-05-05 dogfood): bumped 50 → 80 px. With 50 px,
+   * sustained small drifts (10-25 px per tick) still accumulated streak
+   * and flipped to MOUSE. 80 px requires a clearly intentional motion.
    */
-  handModeThresholdPx: z.number().int().min(10).max(200).default(50),
+  handModeThresholdPx: z.number().int().min(10).max(200).default(80),
   /**
    * BUG-01 streak detection. How many CONSECUTIVE poll ticks must report
    * "delta > effectiveThreshold AND outside settle/debounce" before we
@@ -147,12 +146,13 @@ export const MouseDetectConfig = z.object({
    * - 1  = legacy behavior (single tick triggers, fragile to single-shot
    *        third-party cursor jumps).
    * - 3  = ~300 ms of sustained motion required.
-   * - 5  = current default. ~500 ms; 3 ticks proved insufficient against
-   *        hand-resume bursts that sustain for 300-450 ms (dogfood log
-   *        2026-05-05). 5 ticks adds 200 ms of latency to legitimate
-   *        physical-mouse hand-overs but eliminates the resume-burst flip.
+   * - 5  = ~500 ms; was the previous default.
+   * - 8  = current default (round 5). ~800 ms of sustained mouse motion.
+   *        Adds latency to legit mouse hand-over but virtually eliminates
+   *        spurious flips during hand-resume bursts (dogfood log shows the
+   *        bursts last < 600 ms typically).
    */
-  requiredStreak: z.number().int().min(1).max(10).default(5),
+  requiredStreak: z.number().int().min(1).max(20).default(8),
 });
 export type MouseDetectConfig = z.infer<typeof MouseDetectConfig>;
 
@@ -172,7 +172,11 @@ export type MouseDetectConfig = z.infer<typeof MouseDetectConfig>;
 // ---------------------------------------------------------------------------
 
 export const PttSafetyConfig = z.object({
-  maxHoldMs: z.number().int().min(1000).max(120000).default(30000),
+  // BUG-03 round 6: hard cap lowered 30000 → 10000 ms. A real PTT
+  // dictation rarely exceeds 8 s (the 60 s buffer cap is a separate hard
+  // limit). 10 s is enough for a long sentence but fast enough to release
+  // the user from a stuck DICTATING state if the classifier gets confused.
+  maxHoldMs: z.number().int().min(1000).max(120000).default(10000),
   handLostGraceMs: z.number().int().min(0).max(5000).default(500),
   /** Fraction of screen diagonal — 0.10 = 10%. */
   cursorEscapeDeltaPct: z.number().min(0).max(1).default(0.1),
@@ -217,6 +221,19 @@ export const SettingsV2 = z.object({
   model: z.enum(['base', 'small']).default('base'),
   modelDownloadedSmall: z.boolean().default(false),
   pausedByDefault: z.boolean().default(false),
+  /**
+   * BUG-03 round 7 (2026-05-05): master switch for the PTT dictation
+   * feature. Default OFF because whisper.cpp inside `whisper_init_state`
+   * still triggers STATUS_STACK_BUFFER_OVERRUN that kills the Electron
+   * main process — even though we now run transcribe in a Worker, a Node
+   * worker_threads is a THREAD, and a stack overrun in any thread kills
+   * the whole process. Until smart-whisper is moved into a real
+   * child_process / Electron UtilityProcess, leave the feature disabled
+   * by default so the false-positive fist gesture cannot brick the app.
+   * The user can re-enable from Settings (F2 → Vocale) when they're
+   * ready to dogfood it knowing it may crash.
+   */
+  dictationEnabled: z.boolean().default(false),
   clickSoundVolume: z.number().min(0).max(1).default(0.3),
   filter: FilterSettings.default({}),
   /** Legacy fallback used by IntentEmitter when calibration is null. */
@@ -300,7 +317,14 @@ export function migrateSettings(input: unknown): SettingsV2 {
     if (md !== null && typeof md === 'object') {
       const m = md as Record<string, unknown>;
       if (m['settleMs'] === 50) m['settleMs'] = 200;
-      if (m['handModeThresholdPx'] === 30) m['handModeThresholdPx'] = 50;
+      // round 5: lift legacy 30 px AND legacy 50 px to the new 80 px default.
+      if (m['handModeThresholdPx'] === 30 || m['handModeThresholdPx'] === 50) {
+        m['handModeThresholdPx'] = 80;
+      }
+      // round 5: lift legacy streak 3 and 5 to the new 8 default.
+      if (m['requiredStreak'] === 3 || m['requiredStreak'] === 5) {
+        m['requiredStreak'] = 8;
+      }
     }
     return SettingsV2.parse(obj);
   }

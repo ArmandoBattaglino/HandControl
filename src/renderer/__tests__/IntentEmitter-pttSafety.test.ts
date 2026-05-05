@@ -76,6 +76,7 @@ describe('IntentEmitter PTT safety — hard timeout 30 s', () => {
   it('forces dictateStop after maxHoldMs even if the fist is still held', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     // Default safety config (30 000 ms timeout) is fine — assert against it.
 
     // Drive ~30 500 ms of constant left fist at 33 ms cadence. PTT entry
@@ -109,11 +110,12 @@ describe('IntentEmitter PTT safety — hand-lost grace 500 ms', () => {
   it('forces dictateStop ~500 ms after the left hand disappears', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
 
-    // 12 frames of left fist — enters DICTATING after 250 ms.
+    // 22 frames of left fist — enters DICTATING after 600 ms (BUG-03 round 6).
     const dt = 33;
     let t = 1000;
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 22; i++) {
       e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
       t += dt;
     }
@@ -138,11 +140,12 @@ describe('IntentEmitter PTT safety — hand-lost grace 500 ms', () => {
   it('does NOT fire while the left hand is briefly absent for < 500 ms', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const dt = 33;
     let t = 1000;
 
     // Enter DICTATING.
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 22; i++) {
       e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
       t += dt;
     }
@@ -170,11 +173,12 @@ describe('IntentEmitter PTT safety — cursor escape', () => {
   it('forces dictateStop and emits moveCursor when right fingertip moves > 10 % within 500 ms', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const dt = 33;
     let t = 1000;
 
     // Enter DICTATING with right hand visible at x=0.5.
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 22; i++) {
       e.process([
         hand('fist', 'Left', { x: 0.2, y: 0.5 }),
         hand('idle', 'Right', { x: 0.5, y: 0.5 }),
@@ -220,6 +224,7 @@ describe('IntentEmitter PTT safety — normal hold/release no regression', () =>
   it('fist held 2 s with hand visible: dictateStop only on natural release', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const dt = 33;
     let t = 1000;
 
@@ -254,11 +259,12 @@ describe('IntentEmitter PTT safety — steady right hand', () => {
   it('does NOT fire cursor-escape when right fingertip stays inside the threshold', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     const dt = 33;
     let t = 1000;
 
     // Enter DICTATING with right at x=0.5.
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 22; i++) {
       e.process([
         hand('fist', 'Left', { x: 0.2, y: 0.5 }),
         hand('idle', 'Right', { x: 0.5, y: 0.5 }),
@@ -289,6 +295,7 @@ describe('IntentEmitter.setPttSafety', () => {
   it('respects an updated maxHoldMs from settings', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
     e.setPttSafety({
       maxHoldMs: 1000, // shrink to 1 s for this test
       handLostGraceMs: 500,
@@ -297,9 +304,9 @@ describe('IntentEmitter.setPttSafety', () => {
     });
     const dt = 33;
     let t = 1000;
-    // 1 400 ms of fist — exceeds the shrunken cap. PTT entry needs ~250 ms
-    // before the 1 000 ms timeout starts measuring.
-    const frames = Math.ceil(1400 / dt);
+    // 1 800 ms of fist — exceeds the shrunken cap. PTT entry needs ~600 ms
+    // before the 1 000 ms timeout starts measuring (600+1000 = 1600 ms ≤ 1800).
+    const frames = Math.ceil(1800 / dt);
     for (let i = 0; i < frames; i++) {
       e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
       t += dt;

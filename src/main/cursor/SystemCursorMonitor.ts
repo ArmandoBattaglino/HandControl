@@ -162,14 +162,14 @@ export class SystemCursorMonitor extends EventEmitter {
     // and added requiredStreak=3 to filter single-tick spikes.
     this.settle = opts.settleMs ?? 200;
     this.debounce = opts.debounceMs ?? 200;
-    this.handThreshold = opts.handModeThresholdPx ?? 50;
+    this.handThreshold = opts.handModeThresholdPx ?? 80;
     // BUG-01 round 4 (2026-05-05 dogfood): default streak bumped 3 → 5.
     // 3 ticks (300ms) was still flipping spuriously when the user paused
     // mid-gesture or the hand briefly went out of frame and came back —
     // any 300ms catch-up burst would trip it. 5 ticks (500ms) needs sustained
     // motion that a real physical-mouse user always produces but a tracking
     // resume burst rarely sustains.
-    this.requiredStreak = Math.max(1, opts.requiredStreak ?? 5);
+    this.requiredStreak = Math.max(1, opts.requiredStreak ?? 8);
     this.bootSettleMs = Math.max(0, opts.bootSettleMs ?? 3000);
     this.debug = process.env['HANDCONTROL_LOG_LEVEL'] === 'debug';
   }

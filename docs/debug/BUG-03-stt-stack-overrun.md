@@ -40,6 +40,37 @@ Step ulteriori (in ordine di costo):
 - Patch upstream o vendor di smart-whisper / whisper.cpp con `/STACK:8388608` linker flag.
 - Re-spawn automatico di N tentativi (oggi è singolo: dopo crash, l'utente deve fare un altro PTT per ri-armare).
 
+## Round 6 — feedback dogfood (2026-05-05)
+
+Verificato: il rebuild contro Electron 30 + il refactor a Worker thread NON hanno risolto il crash. Il main process continua a morire con `STATUS_STACK_BUFFER_OVERRUN` durante `whisper_init_state`. Ulteriori fix tentati:
+
+1. **Path del worker**: `process.resourcesPath` punta erroneamente a `node_modules/electron/dist/resources/` in dev. Sostituito con `app.isPackaged`. Pre-flight check di `fsSync.existsSync(workerPath)` aggiunto.
+2. **`PTT_GESTURE: 250 → 600 ms`** per filtrare i falsi positivi di `fist`.
+3. **`pttSafety.maxHoldMs: 30000 → 10000 ms`** per rilasciare l'utente dopo 10 sec invece di 30.
+4. **Esc context-aware**: in DICTATING fa solo `forceIdle` (toast "Dettatura interrotta"), NON quit dell'app.
+5. **`forceIdle()` sul reclaim MOUSE→HAND** in `controlState.on('change')`: se eri in DICTATING quando il flip a MOUSE è scattato, dopo il reclaim torni a IDLE (cursore funziona, niente più "stuck DICTATING").
+6. **`forceIdle()` quando l'init STT fallisce**: se `ensureSttReady` rejected, il FSM esce immediatamente da DICTATING invece di restare bloccato per 10 sec di safety timer.
+7. **`ensureSttReady` retry-friendly**: cache cancellata su failure; il prossimo PTT riprova.
+
+**Esito:** la dettatura entra correttamente, ma il main muore comunque al `whisper_init_state` perché un Node Worker thread è un THREAD, non un processo separato — un `STATUS_STACK_BUFFER_OVERRUN` in qualunque thread del processo Node uccide tutto il processo. Lo stack di 16 MB del worker non è abbastanza per impedire il `__fastfail` interno di whisper.cpp (che dipende dal contenuto audio, non dalla dimensione dello stack del thread che lo invoca).
+
+## Round 7 — feature OFF di default (2026-05-05)
+
+Decisione pragmatica: la dettatura è troppo instabile lato libreria nativa. Aggiunto **master switch `dictationEnabled` (default false)** in `SettingsV2`. Conseguenze:
+- Gesto fist non innesca DICTATE_START se la feature è off (toast informativo "Dettatura disattivata — attiva da Impostazioni").
+- L'app non può più crashare per un PTT involontario.
+- L'utente può riattivare quando vuole (F2 → Vocale, da implementare nella UI Settings — al momento si può flippare manualmente nel JSON `~/.config/handcontrol/config.json` → `dictationEnabled: true`).
+
+### Per riattivare la dettatura in modo stabile in futuro
+
+Servirà uno dei seguenti refactor (in ordine di preferenza):
+1. **Spostare smart-whisper in `Electron.UtilityProcess`** (Electron 22+) — è un processo OS separato, isolation totale, `STATUS_STACK_BUFFER_OVERRUN` non tocca il main.
+2. **Spostare smart-whisper in `child_process.fork(workerPath)`** — Node child process, stesso isolation. Comunicazione via IPC.
+3. **Ricompilare smart-whisper con `/STACK:8388608` linker flag** (Windows MSVC) — aumenta lo stack di TUTTI i thread del modulo native, potenzialmente sufficiente. Non isola crash.
+4. **Switch al modello `tiny`** — meno layer, meno stack pressure. Potrebbe non bastare.
+
+Tracciato in `docs/debug/BUG-03-stt-stack-overrun.md` come "round 7+ futuro".
+
 ---
 
 
