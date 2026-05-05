@@ -1,0 +1,583 @@
+// HandControl — IntentEmitter unit tests (TASK #26).
+//
+// Mocks the PreloadAPI as a plain object of vi.fn() resolved promises and
+// drives synthetic ClassifiedHand sequences through `process()` to verify:
+//   - Right-hand idle: moveCursor invoked with smoothed coords
+//   - Right-hand pinch_thumb_index briefly held → exactly one click('LEFT')
+//   - Right-hand pinch_thumb_index held >400ms → dragStart, then moveCursor,
+//     then dragEnd on release
+//   - Left fist held >250ms → dictateStart; release → dictateStop. During
+//     dictation, simultaneous right-hand pinch does NOT call click.
+//   - Both hands open >1500ms → pauseToggle. While paused, cursor moves do
+//     not emit moveCursor.
+//   - Scissors close pulse → shortcut('ctrl+c'). Subsequent within 500ms
+//     cooldown does NOT fire again.
+
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { IntentEmitter } from '../intents/IntentEmitter';
+import type { PreloadAPI, IntentAck } from '../intents/IntentEmitter';
+import type { ClassifiedHand, GestureLabel, Hand } from '../tracking/GestureClassifier';
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function ok(): Promise<IntentAck> { return Promise.resolve({ ok: true }); }
+
+function makeApi(): { api: PreloadAPI; calls: PreloadAPI } {
+  const api = {
+    moveCursor: vi.fn(() => ok()),
+    click: vi.fn(() => ok()),
+    dragStart: vi.fn(() => ok()),
+    dragEnd: vi.fn(() => ok()),
+    shortcut: vi.fn(() => ok()),
+    dictateStart: vi.fn(() => ok()),
+    dictateAudioChunk: vi.fn(() => ok()),
+    dictateStop: vi.fn(() => ok()),
+    pauseToggle: vi.fn(() => ok()),
+    panicExit: vi.fn(() => ok()),
+    onFsmState: vi.fn(() => () => {}),
+    onToast: vi.fn(() => () => {}),
+    onDictateResult: vi.fn(() => () => {}),
+  } as unknown as PreloadAPI;
+  return { api, calls: api };
+}
+
+function hand(
+  label: GestureLabel,
+  side: Hand,
+  fingertip: { x: number; y: number },
+  palm: { x: number; y: number } = fingertip,
+  ts = 0,
+): ClassifiedHand {
+  return {
+    hand: side,
+    label,
+    confidence: 0.9,
+    fingertip,
+    palmCenter: palm,
+    timestamp: ts,
+  };
+}
+
+// Drive `frames` (each = ClassifiedHand[]) into the emitter at `dtMs` step.
+function drive(
+  emitter: IntentEmitter,
+  frames: ClassifiedHand[][],
+  startMs = 1000,
+  dtMs = 33,
+): void {
+  let t = startMs;
+  for (const f of frames) {
+    emitter.process(f, t);
+    t += dtMs;
+  }
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+});
+
+// ---------------------------------------------------------------------------
+// Cursor tracking
+// ---------------------------------------------------------------------------
+
+describe('IntentEmitter — cursor tracking', () => {
+  it('emits moveCursor with smoothed coords when right hand is idle', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 12; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.5 + i * 0.01, y: 0.5 + i * 0.01 })]);
+    }
+    drive(e, frames, 1000, 50);
+    expect((calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThanOrEqual(5);
+    // moveCursor called with values inside [0,1]
+    const last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    expect(last[0]).toBeGreaterThanOrEqual(0);
+    expect(last[0]).toBeLessThanOrEqual(1);
+  });
+
+  // MIRROR (DEC-021, Feature 1): the webcam display is flipped horizontally,
+  // so the cursor X must invert (1 - x) to match user-perceived motion.
+  // Y stays as-is. The inversion happens AFTER OneEuroFilter, so smoothing
+  // remains correct in raw landmark space.
+  it('mirrors X (1 - filteredX) before moveCursor; Y stays identical', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    // Hold a near-constant landmark x=0.2, y=0.7 for many frames so the
+    // OneEuro filter converges (initial output ≈ first sample) and we can
+    // assert the emitted X is ≈ 1 - 0.2 = 0.8.
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 20; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.2, y: 0.7 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    // Last emit: filtered X has converged to 0.2 → mirrored to 0.8.
+    expect(last[0]).toBeCloseTo(0.8, 5);
+    expect(last[1]).toBeCloseTo(0.7, 5);
+  });
+
+  it('preserves the (1-x, y) mapping across the [0,1] domain', () => {
+    // Drive a sweep of distinct landmark x values, each held long enough for
+    // the filter to converge, and verify each emitted moveCursor call has
+    // emittedX ≈ 1 - landmarkX. This guards the invariant that emits stay in
+    // [0,1] and never accidentally double-flip.
+    const samples = [0.0, 0.25, 0.5, 0.75, 1.0];
+    for (const xL of samples) {
+      const { api, calls } = makeApi();
+      const e = new IntentEmitter(api);
+      const frames: ClassifiedHand[][] = [];
+      for (let i = 0; i < 25; i++) {
+        frames.push([hand('idle', 'Right', { x: xL, y: 0.5 })]);
+      }
+      drive(e, frames, 1000, 33);
+      const last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+      expect(last[0]).toBeGreaterThanOrEqual(0);
+      expect(last[0]).toBeLessThanOrEqual(1);
+      expect(last[0]).toBeCloseTo(1 - xL, 4);
+      expect(last[1]).toBeCloseTo(0.5, 5);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Click
+// ---------------------------------------------------------------------------
+
+describe('IntentEmitter — click', () => {
+  it('fires exactly one click(LEFT) on a brief thumb-index pinch', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    // 200ms of pinch held, then release
+    const frames: ClassifiedHand[][] = [];
+    // 200ms / 33ms ≈ 7 pinch frames (>= CLICK_PINCH 150ms, < DRAG_TRIGGER 400ms)
+    for (let i = 0; i < 7; i++) {
+      frames.push([hand('pinch_thumb_index', 'Right', { x: 0.5, y: 0.5 })]);
+    }
+    // Release frames (idle)
+    for (let i = 0; i < 3; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const clicks = (calls.click as ReturnType<typeof vi.fn>).mock.calls;
+    expect(clicks.length).toBe(1);
+    expect(clicks[0]![0]).toBe('LEFT');
+    expect((calls.dragStart as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it('fires click(RIGHT) on a brief thumb-middle pinch', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 7; i++) {
+      frames.push([hand('pinch_thumb_middle', 'Right', { x: 0.4, y: 0.4 })]);
+    }
+    for (let i = 0; i < 3; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.4, y: 0.4 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const clicks = (calls.click as ReturnType<typeof vi.fn>).mock.calls;
+    expect(clicks.length).toBe(1);
+    expect(clicks[0]![0]).toBe('RIGHT');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Drag
+// ---------------------------------------------------------------------------
+
+describe('IntentEmitter — drag', () => {
+  it('promotes a long pinch to drag and emits dragStart, moveCursor, dragEnd', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    const frames: ClassifiedHand[][] = [];
+    // Hold 600ms pinch (well > DRAG_TRIGGER 400ms), with movement
+    for (let i = 0; i < 18; i++) {
+      const x = 0.4 + i * 0.005;
+      frames.push([hand('pinch_thumb_index', 'Right', { x, y: 0.5 })]);
+    }
+    // Release
+    for (let i = 0; i < 3; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+
+    expect((calls.dragStart as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect((calls.dragEnd as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect((calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(2);
+    // No click should fire when promotion to drag occurred
+    expect((calls.click as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PTT dictation
+// ---------------------------------------------------------------------------
+
+describe('IntentEmitter — PTT dictation', () => {
+  it('starts dictation when left fist held >250ms; stops on release', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    const frames: ClassifiedHand[][] = [];
+    // 12 frames of left fist @ 33ms = ~400ms (>= PTT_GESTURE 250ms)
+    for (let i = 0; i < 12; i++) {
+      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
+    }
+    // Release
+    for (let i = 0; i < 2; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.2, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.dictateStart as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect((calls.dictateStop as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+  });
+
+  it('suppresses cursor + click while DICTATING', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    const frames: ClassifiedHand[][] = [];
+    // First 10 frames: left fist alone, enters DICTATING
+    for (let i = 0; i < 10; i++) {
+      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
+    }
+    // Now both: left fist + right pinch — should NOT click
+    for (let i = 0; i < 8; i++) {
+      frames.push([
+        hand('fist', 'Left', { x: 0.2, y: 0.5 }),
+        hand('pinch_thumb_index', 'Right', { x: 0.7, y: 0.5 }),
+      ]);
+    }
+    // Release pinch but keep fist
+    for (let i = 0; i < 4; i++) {
+      frames.push([
+        hand('fist', 'Left', { x: 0.2, y: 0.5 }),
+        hand('idle', 'Right', { x: 0.7, y: 0.5 }),
+      ]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.dictateStart as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect((calls.click as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+    expect((calls.moveCursor as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pause / resume
+// ---------------------------------------------------------------------------
+
+describe('IntentEmitter — pause debounce (minimize-control-fix AC-1)', () => {
+  it('AC-1.3 — both hands open for ≥1500ms → pauseToggle fires exactly once', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    // Continuous both-open frames @ 33ms over ~1650ms.
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 50; i++) {
+      frames.push([
+        hand('open_palm', 'Right', { x: 0.6, y: 0.5 }),
+        hand('open_palm', 'Left', { x: 0.4, y: 0.5 }),
+      ]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.pauseToggle as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+  });
+
+  it('AC-1.4 — single discordant frame inside the hold window resets the streak', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    const frames: ClassifiedHand[][] = [];
+    // 1000 ms of both-open
+    for (let i = 0; i < 30; i++) {
+      frames.push([
+        hand('open_palm', 'Right', { x: 0.6, y: 0.5 }),
+        hand('open_palm', 'Left', { x: 0.4, y: 0.5 }),
+      ]);
+    }
+    // 1 frame where left is idle (discordant) → streak must reset
+    frames.push([
+      hand('open_palm', 'Right', { x: 0.6, y: 0.5 }),
+      hand('idle', 'Left', { x: 0.4, y: 0.5 }),
+    ]);
+    // Another 1000 ms of both-open — total continuous run < 1500 ms after reset.
+    for (let i = 0; i < 30; i++) {
+      frames.push([
+        hand('open_palm', 'Right', { x: 0.6, y: 0.5 }),
+        hand('open_palm', 'Left', { x: 0.4, y: 0.5 }),
+      ]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.pauseToggle as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it('AC-1.4 — both hands NOT open for 5000ms → no pauseToggle', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 150; i++) {
+      frames.push([
+        hand('idle', 'Right', { x: 0.6, y: 0.5 }),
+        hand('idle', 'Left', { x: 0.4, y: 0.5 }),
+      ]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.pauseToggle as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+});
+
+describe('IntentEmitter — pause/resume', () => {
+  it('pauseToggle on both-hands open held >1500ms; cursor suppressed while paused', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    const frames: ClassifiedHand[][] = [];
+    // 50 frames @ 33ms = 1650ms (>= PAUSE_GESTURE 1500ms)
+    for (let i = 0; i < 50; i++) {
+      frames.push([
+        hand('open_palm', 'Right', { x: 0.6, y: 0.5 }),
+        hand('open_palm', 'Left', { x: 0.4, y: 0.5 }),
+      ]);
+    }
+    // While still in PAUSED, send a right-hand idle (cursor track attempt)
+    for (let i = 0; i < 5; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.7 + i * 0.01, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.pauseToggle as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    // After pause: no cursor calls (we never released both-open before re-paused)
+    expect(e.getMode()).toBe('PAUSED');
+    expect((calls.moveCursor as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Scissors close cooldown
+// ---------------------------------------------------------------------------
+
+describe('IntentEmitter — scissors_close shortcut + cooldown', () => {
+  it('fires ctrl+c on rising edge and respects 500ms cooldown', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    const frames: ClassifiedHand[][] = [];
+    // First close pulse
+    frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
+    frames.push([hand('scissors_close', 'Right', { x: 0.5, y: 0.5 })]);
+    // Stay idle for 100ms
+    for (let i = 0; i < 3; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
+    }
+    // Second close pulse within cooldown window — should be dropped
+    frames.push([hand('scissors_close', 'Right', { x: 0.5, y: 0.5 })]);
+    drive(e, frames, 1000, 33);
+    const shortcuts = (calls.shortcut as ReturnType<typeof vi.fn>).mock.calls;
+    expect(shortcuts.length).toBe(1);
+    expect(shortcuts[0]![0]).toBe('ctrl+c');
+  });
+
+  it('fires ctrl+c twice when separated by >= cooldown', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    // First pulse at t=1000
+    e.process([hand('idle', 'Right', { x: 0.5, y: 0.5 })], 1000);
+    e.process([hand('scissors_close', 'Right', { x: 0.5, y: 0.5 })], 1033);
+    // Re-arm gap: idle for several frames
+    e.process([hand('idle', 'Right', { x: 0.5, y: 0.5 })], 1100);
+    e.process([hand('idle', 'Right', { x: 0.5, y: 0.5 })], 1200);
+    // Second pulse well past 500ms cooldown
+    e.process([hand('scissors_close', 'Right', { x: 0.5, y: 0.5 })], 1700);
+    const shortcuts = (calls.shortcut as ReturnType<typeof vi.fn>).mock.calls;
+    expect(shortcuts.length).toBe(2);
+    expect(shortcuts[0]![0]).toBe('ctrl+c');
+    expect(shortcuts[1]![0]).toBe('ctrl+c');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reset
+// ---------------------------------------------------------------------------
+
+describe('IntentEmitter — reset', () => {
+  it('clears mode and cooldowns after reset()', () => {
+    const { api } = makeApi();
+    const e = new IntentEmitter(api);
+    e.process([hand('idle', 'Right', { x: 0.5, y: 0.5 })], 1000);
+    e.reset();
+    expect(e.getMode()).toBe('IDLE');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Calibration consumption (TASK #v2.19)
+// ---------------------------------------------------------------------------
+
+describe('IntentEmitter — calibration', () => {
+  function makeCalibration(rect: { x1: number; y1: number; x2: number; y2: number }) {
+    return {
+      activeRect: rect,
+      pinchThreshold: 0.05,
+      openPalmRadius: 0.45,
+      dominantHand: 'R' as const,
+      referenceHandSize: 0.4,
+      completedAt: '1970-01-01T00:00:00.000Z',
+    };
+  }
+
+  it('null calibration → falls back to mirror-only behavior (regression-protected)', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    expect(e.getCalibration()).toBeNull();
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 25; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.2, y: 0.7 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    // Pure mirror: emit X = 1 - 0.2 = 0.8; Y unchanged.
+    expect(last[0]).toBeCloseTo(0.8, 4);
+    expect(last[1]).toBeCloseTo(0.7, 5);
+  });
+
+  it('center of activeRect maps to (mirrored) screen center', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setCalibration(makeCalibration({ x1: 0.2, y1: 0.2, x2: 0.8, y2: 0.8 }));
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 25; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    // (0.5 - 0.2) / 0.6 = 0.5; mirrored → 1 - 0.5 = 0.5.
+    expect(last[0]).toBeCloseTo(0.5, 4);
+    expect(last[1]).toBeCloseTo(0.5, 4);
+  });
+
+  it('top-left corner of activeRect maps to (1, 0) on screen', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setCalibration(makeCalibration({ x1: 0.2, y1: 0.2, x2: 0.8, y2: 0.8 }));
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 25; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.2, y: 0.2 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    // (0.2 - 0.2) / 0.6 = 0; mirror → 1 - 0 = 1.
+    expect(last[0]).toBeCloseTo(1, 4);
+    expect(last[1]).toBeCloseTo(0, 4);
+  });
+
+  it('hand outside activeRect → cursor clamps at screen edge', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setCalibration(makeCalibration({ x1: 0.2, y1: 0.2, x2: 0.8, y2: 0.8 }));
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 25; i++) {
+      // Way to the right of the rect — should clamp at cx=1; mirrored → 0.
+      frames.push([hand('idle', 'Right', { x: 0.95, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    expect(last[0]).toBeGreaterThanOrEqual(0);
+    expect(last[0]).toBeLessThanOrEqual(0.05); // clamped to mirrored=0
+    expect(last[1]).toBeCloseTo(0.5, 4);
+  });
+
+  it('setCalibration reflects on next frame (no caching)', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    // Start without calibration → mirror-only.
+    let frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 20; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    let last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    expect(last[0]).toBeCloseTo(0.5, 4); // mirror of 0.5
+
+    // Apply calibration with rect [0.4, 0.4, 0.6, 0.6] — center stays at 0.5.
+    e.setCalibration(makeCalibration({ x1: 0.4, y1: 0.4, x2: 0.6, y2: 0.6 }));
+    frames = [];
+    for (let i = 0; i < 20; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
+    }
+    drive(e, frames, 2000, 33);
+    last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    // (0.5 - 0.4) / 0.2 = 0.5; mirror → 0.5
+    expect(last[0]).toBeCloseTo(0.5, 4);
+    // Switch back to null
+    e.setCalibration(null);
+    expect(e.getCalibration()).toBeNull();
+  });
+
+  it('degenerate calibration (zero-width rect) gracefully falls back to mirror-only', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    // x2 < x1 — width below 0.01 → falls back.
+    e.setCalibration(makeCalibration({ x1: 0.5, y1: 0.5, x2: 0.5, y2: 0.5 }));
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 20; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.3, y: 0.4 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    expect(last[0]).toBeCloseTo(0.7, 4); // pure mirror
+    expect(last[1]).toBeCloseTo(0.4, 4);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Blocco 5 — Reclaim gesture (DoublePinchReclaimDetector wiring)
+// ---------------------------------------------------------------------------
+
+describe('IntentEmitter — Blocco 5 reclaim gesture', () => {
+  it('calls api.setControlSource("HAND") when the reclaim detector fires', () => {
+    const { api, calls } = makeApi();
+    // Inject the optional setControlSource RPC and showToast hook.
+    const setControlSource = vi.fn(() => Promise.resolve({ ok: true }));
+    const showToast = vi.fn();
+    (api as unknown as { setControlSource: typeof setControlSource }).setControlSource = setControlSource;
+    (api as unknown as { showToast: typeof showToast }).showToast = showToast;
+    const e = new IntentEmitter(api);
+
+    // Mock the reclaim detector to fire on the second frame.
+    const det = e._getReclaimDetector();
+    let fireOnce = false;
+    const origProcess = det.process.bind(det);
+    det.process = ((hands, t) => {
+      // Drive the real detector for state hygiene, but override the return
+      // exactly once so we can assert the wiring without crafting a full
+      // gesture sequence here (covered separately in DoublePinchReclaimDetector.test.ts).
+      origProcess(hands, t);
+      if (!fireOnce) { fireOnce = true; return false; }
+      return true;
+    }) as typeof det.process;
+
+    // First frame: detector returns false → no setControlSource yet.
+    e.process([], 1000);
+    expect(setControlSource).not.toHaveBeenCalled();
+
+    // Second frame: detector returns true → emitter must invoke RPC + toast.
+    e.process([], 1033);
+    expect(setControlSource).toHaveBeenCalledTimes(1);
+    expect(setControlSource).toHaveBeenCalledWith('HAND');
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith(expect.objectContaining({
+      level: 'info',
+      message: 'Controllo mani attivato',
+    }));
+    // Sanity: the per-frame moveCursor pipeline hasn't fired (no right hand).
+    expect((calls.moveCursor as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it('silently no-ops when api.setControlSource is undefined (older preload)', () => {
+    const { api } = makeApi();
+    // No setControlSource on the api stub — the emitter must NOT throw.
+    const e = new IntentEmitter(api);
+
+    const det = e._getReclaimDetector();
+    det.process = (() => true) as typeof det.process;
+
+    expect(() => e.process([], 1000)).not.toThrow();
+  });
+});

@@ -1,0 +1,782 @@
+// HandControl — IntentEmitter (PRD §11.6, TASK #25).
+//
+// Renderer-side advisory FSM. Consumes per-frame `ClassifiedHand[]` from
+// GestureClassifier and translates time-confirmed gesture sequences into
+// Intent invocations on the preload-exposed API (`window.handcontrol.*`).
+//
+// Authority model (DEC-014, PRD §11.6):
+//   - The renderer FSM is *advisory*. Cooldown enforcement and mode invariants
+//     also live in the main FSM, which is the source of truth. We mirror them
+//     here to provide responsive UI feedback (no IPC round-trip needed to know
+//     a click was suppressed) and defense in depth.
+//   - Every Intent goes through the supplied `PreloadAPI` — never directly
+//     through `ipcRenderer`. The renderer is treated as untrusted; IPC is
+//     gated by the preload bridge with `contextIsolation: true`.
+//
+// Privacy invariants:
+//   - We never log Intent payloads. Audio chunks (PCM) are pumped by the
+//     dedicated MicCapture pipeline; this module only emits start/stop bracket
+//     calls. `console.warn` calls in this module never include payload fields.
+//
+// Time model:
+//   - All hold tracking uses `tMs` passed by the caller (typically
+//     `performance.now()`); never frame counts (DEC-008).
+//   - Cursor moves are throttled to ~30 Hz so we don't flood the IPC pipe on
+//     90Hz/120Hz monitors. The OneEuro filters smooth raw landmark x,y in
+//     normalized [0,1] space.
+
+import { OneEuroFilter, DEFAULT_ONEEURO } from '../filter/OneEuroFilter';
+import type { OneEuroParams } from '../filter/OneEuroFilter';
+import type { ClassifiedHand, GestureLabel, Point2 } from '../tracking/GestureClassifier';
+import type { FsmState } from '@shared/fsm';
+import { HOLD_THRESHOLDS_MS, COOLDOWNS_MS } from '@shared/fsm';
+import type { CalibrationData, PttSafetyConfig } from '@shared/settings-v2';
+import { DoublePinchReclaimDetector } from '../gestures/DoublePinchReclaimDetector';
+
+export type { OneEuroParams };
+
+// Default PTT safety config — keeps the emitter usable when AppRoot has not
+// yet wired settings (test harnesses, early-boot frames). Mirrors
+// `PttSafetyConfig` defaults in `@shared/settings-v2`.
+const DEFAULT_PTT_SAFETY: PttSafetyConfig = {
+  maxHoldMs: 30000,
+  handLostGraceMs: 500,
+  cursorEscapeDeltaPct: 0.1,
+  cursorEscapeWindowMs: 500,
+};
+
+// ---------------------------------------------------------------------------
+// Preload API surface (renderer → main bridge)
+// ---------------------------------------------------------------------------
+
+export type IntentAck = { ok: true } | { ok: false; reason?: string };
+
+export interface PreloadAPI {
+  moveCursor: (x: number, y: number) => Promise<IntentAck>;
+  click: (button: 'LEFT' | 'RIGHT') => Promise<IntentAck>;
+  dragStart: (x: number, y: number) => Promise<IntentAck>;
+  dragEnd: (x: number, y: number) => Promise<IntentAck>;
+  shortcut: (kind: 'alt+tab' | 'alt+shift+tab' | 'ctrl+tab' | 'ctrl+c' | 'ctrl+v') => Promise<IntentAck>;
+  dictateStart: () => Promise<IntentAck>;
+  dictateAudioChunk: (pcm: ArrayBuffer) => Promise<IntentAck>;
+  dictateStop: () => Promise<IntentAck>;
+  pauseToggle: () => Promise<IntentAck>;
+  panicExit: () => Promise<IntentAck>;
+  /** Blocco 5 — RPC to flip the main-process control source. The reclaim
+   *  detector calls this with `'HAND'` when the user double-pinches both
+   *  hands to escape MOUSE control. Optional so older preload bundles (and
+   *  unit-test stubs) don't break. */
+  setControlSource?: (source: 'HAND' | 'MOUSE') => Promise<{ ok: boolean }>;
+  onFsmState: (cb: (event: { state: FsmState; previous: FsmState; reason: string }) => void) => () => void;
+  onToast: (cb: (toast: { level: 'info' | 'warn' | 'error'; message: string; durationMs?: number }) => void) => () => void;
+  onDictateResult: (cb: (r: { success: boolean; error?: string }) => void) => () => void;
+  /** Optional local-toast hook used by PTT safety nets (Blocco 3). When
+   *  AppRoot wires this to the OverlayRenderer, the emitter can surface a
+   *  user-visible reason whenever DICTATE_STOP is forced by a safety guard.
+   *  When unset (e.g. in unit tests), the emitter falls back to a privacy-safe
+   *  `console.info` line. */
+  showToast?: (toast: { level: 'info' | 'warn' | 'error'; message: string; durationMs?: number }) => void;
+}
+
+// ---------------------------------------------------------------------------
+// Internal mode (advisory; main FSM is authoritative)
+// ---------------------------------------------------------------------------
+
+export type EmitterMode =
+  | 'IDLE'
+  | 'CURSOR'
+  | 'CLICKING'
+  | 'DRAGGING'
+  | 'DICTATING'
+  | 'PAUSED';
+
+type CooldownKey =
+  | 'CLICK'
+  | 'SHORTCUT_CTRL_C'
+  | 'SHORTCUT_CTRL_V'
+  | 'SHORTCUT_ALT_TAB'
+  | 'SHORTCUT_ALT_SHIFT_TAB'
+  | 'SHORTCUT_CTRL_TAB'
+  | 'PAUSE'
+  | 'DICTATE';
+
+const SHORTCUT_COOLDOWN_KEYS: Record<
+  'alt+tab' | 'alt+shift+tab' | 'ctrl+tab' | 'ctrl+c' | 'ctrl+v',
+  CooldownKey
+> = {
+  'alt+tab': 'SHORTCUT_ALT_TAB',
+  'alt+shift+tab': 'SHORTCUT_ALT_SHIFT_TAB',
+  'ctrl+tab': 'SHORTCUT_CTRL_TAB',
+  'ctrl+c': 'SHORTCUT_CTRL_C',
+  'ctrl+v': 'SHORTCUT_CTRL_V',
+};
+
+const CURSOR_THROTTLE_MS = 33; // ~30 Hz
+const SWIPE_WINDOW_MS = 300;
+const SWIPE_VELOCITY = 0.6; // normalized units / sec, dominant axis
+
+type HoldKey = GestureLabel | 'both_open' | 'left_fist';
+
+interface SwipeSample {
+  t: number;
+  x: number;
+  y: number;
+}
+
+// ---------------------------------------------------------------------------
+// IntentEmitter
+// ---------------------------------------------------------------------------
+
+export class IntentEmitter {
+  private readonly xFilter: OneEuroFilter;
+  private readonly yFilter: OneEuroFilter;
+  private mode: EmitterMode = 'IDLE';
+
+  /** Hold start times keyed by gesture label or composite key. */
+  private holdStart: Partial<Record<HoldKey, number>> = {};
+
+  /** Cooldown last-fire timestamps. */
+  private cooldown: Partial<Record<CooldownKey, number>> = {};
+
+  /** Cursor throttling: last `moveCursor()` emit time. */
+  private lastMoveAt = 0;
+
+  /** Drag bookkeeping. */
+  private dragActive = false;
+  private dragLastX = 0.5;
+  private dragLastY = 0.5;
+
+  /** Click-pinch hold tracking — set on enter, cleared on release. */
+  private pinchKindHeld: 'pinch_thumb_index' | 'pinch_thumb_middle' | null = null;
+
+  /** Swipe sample ring for left-hand wrist (palm center) over SWIPE_WINDOW_MS. */
+  private leftSwipeSamples: SwipeSample[] = [];
+
+  /** Last emitted PauseToggle was acted on — used to avoid repeated pulses. */
+  private pauseLatched = false;
+
+  /**
+   * Frame-streak debounce for the pause gesture (AC-1.2 / minimize-control-fix).
+   * Records the timestamp of the FIRST frame in the current contiguous "both
+   * hands open_palm" streak. Reset to `null` on ANY frame where bothOpen is
+   * false — a single discordant frame inside the 1500 ms hold window must
+   * cancel the pause emit so naturally-shown hands cannot accidentally pause
+   * the FSM. See docs/plans/minimize-control-fix.md AC-1.
+   */
+  private pauseStreakStart: number | null = null;
+
+  /** Scissors-close pulse: only fire on rising edge (label transition idle→close). */
+  private scissorsLast: GestureLabel | null = null;
+
+  /** Same for palm_flick_down. */
+  private flickLast: GestureLabel | null = null;
+
+  /** TASK #v2.19 — current calibration; null falls back to mirror-only behavior. */
+  private calibration: CalibrationData | null = null;
+
+  // ---- Blocco 3 — PTT safety nets ---------------------------------------
+  /** Active PTT safety config; AppRoot pushes settings updates via setPttSafety. */
+  private pttSafety: PttSafetyConfig = { ...DEFAULT_PTT_SAFETY };
+
+  /** Wall time at which the current DICTATING session started; null when idle.
+   *  Reset on every fist-release transition AND on any safety-net STOP. */
+  private pttStartedAt: number | null = null;
+
+  /** Last frame timestamp at which a left hand (any label) was visible.
+   *  Used by the hand-lost grace guard; null when no left hand has been seen
+   *  in the current DICTATING session. Reset on STOP. */
+  private lastLeftHandSeenAt: number | null = null;
+
+  /** Right-hand fingertip position recorded at DICTATING entry. Null if no
+   *  right hand was visible at entry — the cursor-escape guard then no-ops
+   *  for that session (re-armed if/when the right hand reappears). */
+  private dictatingEntryRightTip: { x: number; y: number } | null = null;
+
+  // ---- Blocco 5 — reclaim gesture (double-pinch both hands) ------------
+  /** Detects the "exit MOUSE control" gesture. Runs every frame regardless
+   *  of mode — it MUST work even when controlSource === MOUSE (that's the
+   *  whole point: the only way to escape MOUSE mode is this gesture). */
+  private readonly reclaimDetector: DoublePinchReclaimDetector;
+
+  constructor(private readonly api: PreloadAPI, params?: OneEuroParams) {
+    this.xFilter = new OneEuroFilter(params ?? DEFAULT_ONEEURO);
+    this.yFilter = new OneEuroFilter(params ?? DEFAULT_ONEEURO);
+    this.reclaimDetector = new DoublePinchReclaimDetector();
+  }
+
+  /** Test-only accessor for the reclaim detector. Production callers should
+   *  not depend on this — the detector is wholly owned by the emitter. */
+  _getReclaimDetector(): DoublePinchReclaimDetector {
+    return this.reclaimDetector;
+  }
+
+  /**
+   * Update the PTT safety config. AppRoot calls this on bootstrap and on
+   * every `settings:updated` reverse-channel event. Values are copied
+   * defensively so later mutations of the source object do not leak in.
+   */
+  setPttSafety(cfg: PttSafetyConfig): void {
+    this.pttSafety = {
+      maxHoldMs: cfg.maxHoldMs,
+      handLostGraceMs: cfg.handLostGraceMs,
+      cursorEscapeDeltaPct: cfg.cursorEscapeDeltaPct,
+      cursorEscapeWindowMs: cfg.cursorEscapeWindowMs,
+    };
+  }
+
+  getPttSafety(): PttSafetyConfig { return { ...this.pttSafety }; }
+
+  /**
+   * Update the active calibration. AppRoot calls this on bootstrap and on
+   * every `settings:updated` reverse-channel event. Passing `null` reverts to
+   * the v2.7 fallback (X-mirror only, no rect remapping).
+   */
+  setCalibration(cal: CalibrationData | null): void {
+    this.calibration = cal;
+  }
+
+  getCalibration(): CalibrationData | null {
+    return this.calibration;
+  }
+
+  // -------------------------------------------------------------------------
+  // Public API
+  // -------------------------------------------------------------------------
+
+  getMode(): EmitterMode { return this.mode; }
+
+  setMode(mode: EmitterMode): void {
+    this.mode = mode;
+    if (mode !== 'CURSOR' && mode !== 'CLICKING' && mode !== 'DRAGGING') {
+      this.xFilter.reset();
+      this.yFilter.reset();
+    }
+  }
+
+  reset(): void {
+    this.mode = 'IDLE';
+    this.holdStart = {};
+    this.cooldown = {};
+    this.lastMoveAt = 0;
+    this.dragActive = false;
+    this.pinchKindHeld = null;
+    this.leftSwipeSamples = [];
+    this.pauseLatched = false;
+    this.scissorsLast = null;
+    this.flickLast = null;
+    this.pttStartedAt = null;
+    this.lastLeftHandSeenAt = null;
+    this.dictatingEntryRightTip = null;
+    this.pauseStreakStart = null;
+    this.reclaimDetector.reset();
+    this.xFilter.reset();
+    this.yFilter.reset();
+  }
+
+  /**
+   * Process a frame of classified hands. `tMs` should be `performance.now()`.
+   * This is the single entry point — all FSM transitions happen here.
+   */
+  process(hands: ReadonlyArray<ClassifiedHand>, tMs: number): void {
+    const right = hands.find((h) => h.hand === 'Right');
+    const left = hands.find((h) => h.hand === 'Left');
+
+    // -----------------------------------------------------------------------
+    // 0. Reclaim gesture (Blocco 5) — runs FIRST and unconditionally.
+    // Even in MOUSE control, PAUSED, or DICTATING, the user must always be
+    // able to escape MOUSE mode by double-pinching both hands. We feed every
+    // frame to the detector regardless of mode and react when it fires.
+    // -----------------------------------------------------------------------
+    if (this.reclaimDetector.process(hands, tMs)) {
+      if (typeof this.api.setControlSource === 'function') {
+        this.api.setControlSource('HAND').catch(noop);
+      }
+      if (typeof this.api.showToast === 'function') {
+        try {
+          this.api.showToast({
+            level: 'info',
+            message: 'Controllo mani attivato',
+            durationMs: 2500,
+          });
+        } catch {
+          // Toast surface failure must not affect the rest of the frame pipeline.
+        }
+      }
+    }
+
+    // Blocco 3 (Step 5) — record any visible left hand BEFORE the PTT path,
+    // so the hand-lost grace timer below has a fresh "last seen" anchor even
+    // when the user is in idle/open_palm/etc. (not just during a fist hold).
+    if (left) this.lastLeftHandSeenAt = tMs;
+
+    // -----------------------------------------------------------------------
+    // 1. Pause / resume — both hands open & held
+    // -----------------------------------------------------------------------
+    const bothOpen = !!(right && left
+      && right.label === 'open_palm'
+      && left.label === 'open_palm');
+    this.handlePauseHold(bothOpen, tMs);
+
+    if (this.mode === 'PAUSED') {
+      // Suppress everything except continued un-pause detection.
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. PTT dictation — left fist held + safety nets (Blocco 3)
+    // -----------------------------------------------------------------------
+    const leftFist = !!(left && left.label === 'fist');
+    const wasDictatingBefore = this.mode === 'DICTATING';
+    // When the left hand is ABSENT (not classified at all this frame) we do
+    // NOT treat that as a fist-release: tracking dropouts must go through the
+    // hand-lost grace guard below, not trip an instant DICTATE_STOP. If the
+    // left hand IS present with a non-fist label, that IS a release.
+    const leftHandPresent = !!left;
+    if (leftHandPresent) {
+      this.handlePttHold(leftFist, tMs);
+    } else if (this.mode !== 'DICTATING') {
+      // Outside DICTATING with no left hand visible: clear any partial fist
+      // timer so a hand reappearance starts a fresh hold window. Inside
+      // DICTATING we leave state intact and rely on the grace guard below.
+      delete this.holdStart.left_fist;
+    }
+
+    // Just transitioned INTO DICTATING this frame? Snapshot the right
+    // fingertip for the cursor-escape guard. If no right hand is visible at
+    // entry, the snapshot stays null and the guard no-ops for this session.
+    if (this.mode === 'DICTATING' && !wasDictatingBefore) {
+      this.dictatingEntryRightTip = right
+        ? { x: right.fingertip.x, y: right.fingertip.y }
+        : null;
+    }
+
+    // Safety net: hard 30 s timeout while DICTATING.
+    if (this.mode === 'DICTATING' && this.pttStartedAt !== null
+        && tMs - this.pttStartedAt > this.pttSafety.maxHoldMs) {
+      this.forceDictateStop('Dettatura terminata (timeout 30s)');
+    }
+
+    // Safety net: hand-lost grace. If the left hand has not been observed for
+    // longer than `handLostGraceMs`, end PTT. Tolerates brief MediaPipe
+    // dropouts via the configurable window (default 500 ms).
+    if (this.mode === 'DICTATING' && this.lastLeftHandSeenAt !== null
+        && tMs - this.lastLeftHandSeenAt > this.pttSafety.handLostGraceMs) {
+      this.forceDictateStop('Dettatura terminata (mano persa)');
+    }
+
+    // Safety net: cursor escape. If the right hand moves > X% within the
+    // configured window after DICTATING entry, treat as accidental and end
+    // PTT. We deliberately fall through to the cursor branch below so the
+    // user's intent (move the cursor) is honored on the same frame.
+    if (this.mode === 'DICTATING' && right && this.dictatingEntryRightTip
+        && this.pttStartedAt !== null
+        && tMs - this.pttStartedAt < this.pttSafety.cursorEscapeWindowMs) {
+      const dx = right.fingertip.x - this.dictatingEntryRightTip.x;
+      const dy = right.fingertip.y - this.dictatingEntryRightTip.y;
+      const delta = Math.sqrt(dx * dx + dy * dy);
+      if (delta > this.pttSafety.cursorEscapeDeltaPct) {
+        this.forceDictateStop('Dettatura interrotta (cursore attivo)');
+        // Fall through — the rest of process() will emit MOVE_CURSOR.
+      }
+    }
+
+    if (this.mode === 'DICTATING') {
+      // Suppress cursor + click + shortcut emits during dictation (PRD §4.5).
+      // Update swipe samples regardless so left-hand release does not produce
+      // a stale velocity burst on resume.
+      if (left) this.recordSwipeSample(left.palmCenter, tMs);
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Cursor / click / drag — right hand
+    // -----------------------------------------------------------------------
+    if (right) {
+      this.handleRightHand(right, tMs);
+    } else {
+      // No right hand: cancel drag if needed and clear pinch hold.
+      this.cancelPinchHold();
+      if (this.dragActive) {
+        this.emitDragEnd(this.dragLastX, this.dragLastY).catch(noop);
+        this.dragActive = false;
+        this.mode = 'CURSOR';
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Right-hand pulse shortcuts (scissors_close, palm_flick_down)
+    // -----------------------------------------------------------------------
+    this.handleRightPulses(right, tMs);
+
+    // -----------------------------------------------------------------------
+    // 5. Left-hand swipe shortcuts
+    // -----------------------------------------------------------------------
+    if (left) {
+      this.recordSwipeSample(left.palmCenter, tMs);
+      this.handleLeftSwipe(tMs);
+    } else {
+      this.leftSwipeSamples = [];
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pause / resume
+  // -------------------------------------------------------------------------
+
+  private handlePauseHold(bothOpen: boolean, tMs: number): void {
+    if (bothOpen) {
+      // Frame-streak debounce (AC-1.2): start streak on first contiguous
+      // both-open frame; emit pauseToggle once the streak has accumulated
+      // PAUSE_GESTURE ms WITHOUT a single discordant frame breaking it.
+      if (this.pauseStreakStart === null) {
+        this.pauseStreakStart = tMs;
+        this.holdStart.both_open = tMs;
+      }
+      const held = tMs - this.pauseStreakStart;
+      if (held >= HOLD_THRESHOLDS_MS.PAUSE_GESTURE && !this.pauseLatched) {
+        if (this.canFire('PAUSE', tMs, COOLDOWNS_MS.PAUSE)) {
+          this.cooldown.PAUSE = tMs;
+          this.pauseLatched = true;
+          this.mode = this.mode === 'PAUSED' ? 'IDLE' : 'PAUSED';
+          // Reset streak so a one-shot emit per hold (re-arm requires a
+          // discordant frame to break the streak).
+          this.pauseStreakStart = null;
+          delete this.holdStart.both_open;
+          this.api.pauseToggle().catch(noop);
+        }
+      }
+    } else {
+      // Any single discordant frame breaks the streak IMMEDIATELY (AC-1.2).
+      this.pauseStreakStart = null;
+      delete this.holdStart.both_open;
+      // Allow re-arm only after the gesture is released
+      if (this.pauseLatched) this.pauseLatched = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // PTT dictation
+  // -------------------------------------------------------------------------
+
+  private handlePttHold(leftFist: boolean, tMs: number): void {
+    if (leftFist) {
+      const start = this.holdStart.left_fist ?? tMs;
+      if (this.holdStart.left_fist === undefined) this.holdStart.left_fist = start;
+      if (this.mode !== 'DICTATING'
+          && this.pttStartedAt === null
+          && tMs - start >= HOLD_THRESHOLDS_MS.PTT_GESTURE) {
+        if (this.canFire('DICTATE', tMs, COOLDOWNS_MS.DICTATE)) {
+          this.cooldown.DICTATE = tMs;
+          this.mode = 'DICTATING';
+          this.pttStartedAt = tMs;
+          // Snapshot right-hand fingertip for the cursor-escape guard. We rely
+          // on the most recently classified frame's right hand; the closure
+          // below handles the absence-at-entry case (guard no-ops, re-arms if
+          // the right hand reappears later — see process()).
+          this.dictatingEntryRightTip = null;
+          this.api.dictateStart().catch(noop);
+        }
+      }
+    } else {
+      const wasDictating = this.mode === 'DICTATING';
+      delete this.holdStart.left_fist;
+      // Releasing the fist clears the safety latch so the next fist hold can
+      // start a fresh DICTATING session.
+      if (this.pttStartedAt !== null && !wasDictating) {
+        // Safety nets had already forced STOP; this is the natural release —
+        // just clear the latch so a future hold re-arms.
+        this.pttStartedAt = null;
+      }
+      if (wasDictating) {
+        this.forceDictateStop(null);
+      }
+    }
+  }
+
+  /**
+   * Force DICTATE_STOP from any safety net (timeout / hand-lost / cursor
+   * escape) OR from the natural fist-release path. `reason` is the toast text
+   * to surface to the user; pass `null` for the natural release (no toast).
+   *
+   * Centralizing the teardown here ensures the latch state stays consistent:
+   * `pttStartedAt` lingers until the fist is released (so a single hold can't
+   * re-trigger DICTATING after a forced stop), `lastLeftHandSeenAt` is reset
+   * so the next session starts with a clean grace window, and the cursor
+   * escape baseline is cleared.
+   */
+  private forceDictateStop(reason: string | null): void {
+    this.mode = 'IDLE';
+    this.dictatingEntryRightTip = null;
+    this.lastLeftHandSeenAt = null;
+    if (reason === null) {
+      // Natural release — clear the latch so the next fist hold can start a
+      // new session immediately.
+      this.pttStartedAt = null;
+    }
+    // For safety-net stops we deliberately KEEP `pttStartedAt !== null` until
+    // the user releases the fist; `handlePttHold` reads this latch to refuse
+    // re-entering DICTATING on the same hold.
+    this.api.dictateStop().catch(noop);
+    if (reason !== null) {
+      if (typeof this.api.showToast === 'function') {
+        try {
+          this.api.showToast({ level: 'info', message: reason, durationMs: 3000 });
+        } catch {
+          // Toast surface failure must not affect the FSM.
+        }
+      } else {
+        // No toast surface wired — log a privacy-safe single-line notice.
+        // eslint-disable-next-line no-console
+        console.info(`[IntentEmitter] PTT safety stop: ${reason}`);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Right-hand cursor / click / drag
+  // -------------------------------------------------------------------------
+
+  private handleRightHand(right: ClassifiedHand, tMs: number): void {
+    // Filtered cursor coords from fingertip (INDEX_FINGER_TIP).
+    const fx = this.xFilter.filter(right.fingertip.x, tMs);
+    const fy = this.yFilter.filter(right.fingertip.y, tMs);
+    const x = clamp01(fx);
+    const y = clamp01(fy);
+
+    // Pinch handling — leading edge starts a hold timer; rising past
+    // CLICK_PINCH but below DRAG_TRIGGER plus a release fires CLICK; rising
+    // past DRAG_TRIGGER promotes to DRAGGING.
+    if (right.label === 'pinch_thumb_index' || right.label === 'pinch_thumb_middle') {
+      const kind = right.label;
+      if (this.pinchKindHeld === null) {
+        this.pinchKindHeld = kind;
+        this.holdStart[kind] = tMs;
+      } else if (this.pinchKindHeld !== kind) {
+        // Switching pinch kind cancels and restarts.
+        this.cancelPinchHold();
+        this.pinchKindHeld = kind;
+        this.holdStart[kind] = tMs;
+      }
+      const held = tMs - (this.holdStart[kind] ?? tMs);
+
+      // Promote to DRAG if held long enough.
+      if (held >= HOLD_THRESHOLDS_MS.DRAG_TRIGGER && !this.dragActive
+          && this.pinchKindHeld === 'pinch_thumb_index') {
+        this.dragActive = true;
+        this.mode = 'DRAGGING';
+        this.dragLastX = x;
+        this.dragLastY = y;
+        // MIRROR + CALIBRATION (DEC-021, TASK #v2.19): invert X (mirror) and
+        // remap (x, y) through `calibration.activeRect` to full-screen [0,1].
+        const m = this.mapToScreen(x, y);
+        this.api.dragStart(m.x, m.y).catch(noop);
+        // While dragging, follow cursor (throttled).
+      }
+
+      if (this.dragActive) {
+        if (tMs - this.lastMoveAt >= CURSOR_THROTTLE_MS) {
+          this.lastMoveAt = tMs;
+          this.dragLastX = x;
+          this.dragLastY = y;
+          const m = this.mapToScreen(x, y);
+          this.api.moveCursor(m.x, m.y).catch(noop);
+        }
+      } else {
+        // Pre-click pinch: stay in CURSOR mode visually; cursor still tracks
+        // (lets the user hover-then-click). Do NOT emit click yet.
+        this.mode = 'CLICKING';
+        if (tMs - this.lastMoveAt >= CURSOR_THROTTLE_MS) {
+          this.lastMoveAt = tMs;
+          const m = this.mapToScreen(x, y);
+          this.api.moveCursor(m.x, m.y).catch(noop);
+        }
+      }
+    } else {
+      // Pinch released
+      if (this.pinchKindHeld !== null) {
+        const kind = this.pinchKindHeld;
+        const start = this.holdStart[kind] ?? tMs;
+        const held = tMs - start;
+        this.cancelPinchHold();
+        if (this.dragActive) {
+          this.dragActive = false;
+          this.dragLastX = x;
+          this.dragLastY = y;
+          this.mode = 'CURSOR';
+          const m = this.mapToScreen(x, y);
+          this.api.dragEnd(m.x, m.y).catch(noop);
+        } else if (held >= HOLD_THRESHOLDS_MS.CLICK_PINCH
+                   && held < HOLD_THRESHOLDS_MS.DRAG_TRIGGER) {
+          if (this.canFire('CLICK', tMs, COOLDOWNS_MS.CLICK)) {
+            this.cooldown.CLICK = tMs;
+            const button = kind === 'pinch_thumb_index' ? 'LEFT' : 'RIGHT';
+            this.api.click(button).catch(noop);
+          }
+          this.mode = 'CURSOR';
+        } else {
+          // Too brief: ignore, return to CURSOR.
+          this.mode = 'CURSOR';
+        }
+      } else {
+        // Pure cursor tracking — only when label is 'idle' (not open_palm,
+        // scissors_close, etc., which are reserved for shortcuts/pulses).
+        if (right.label === 'idle') {
+          if (this.mode !== 'DRAGGING') this.mode = 'CURSOR';
+          if (tMs - this.lastMoveAt >= CURSOR_THROTTLE_MS) {
+            this.lastMoveAt = tMs;
+            // MIRROR (DEC-021) + CALIBRATION (TASK #v2.19): map raw landmark
+            // through `calibration.activeRect` to full-screen [0,1] and mirror
+            // X. Mirroring/remap happens AFTER OneEuroFilter so smoothing
+            // remains correct in raw landmark space.
+            const m = this.mapToScreen(x, y);
+            this.api.moveCursor(m.x, m.y).catch(noop);
+          }
+        }
+      }
+    }
+  }
+
+  private cancelPinchHold(): void {
+    if (this.pinchKindHeld) {
+      delete this.holdStart[this.pinchKindHeld];
+      this.pinchKindHeld = null;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Right-hand pulse shortcuts (rising-edge only)
+  // -------------------------------------------------------------------------
+
+  private handleRightPulses(right: ClassifiedHand | undefined, tMs: number): void {
+    if (!right) {
+      this.scissorsLast = null;
+      this.flickLast = null;
+      return;
+    }
+    // Scissors close → ctrl+c
+    if (right.label === 'scissors_close' && this.scissorsLast !== 'scissors_close') {
+      this.fireShortcut('ctrl+c', tMs);
+    }
+    this.scissorsLast = right.label;
+
+    // Palm flick down → ctrl+v
+    if (right.label === 'palm_flick_down' && this.flickLast !== 'palm_flick_down') {
+      this.fireShortcut('ctrl+v', tMs);
+    }
+    this.flickLast = right.label;
+  }
+
+  // -------------------------------------------------------------------------
+  // Left-hand swipe shortcuts
+  // -------------------------------------------------------------------------
+
+  private recordSwipeSample(p: Point2, tMs: number): void {
+    this.leftSwipeSamples.push({ t: tMs, x: p.x, y: p.y });
+    const cutoff = tMs - SWIPE_WINDOW_MS;
+    while (this.leftSwipeSamples.length > 0 && this.leftSwipeSamples[0]!.t < cutoff) {
+      this.leftSwipeSamples.shift();
+    }
+  }
+
+  private handleLeftSwipe(tMs: number): void {
+    if (this.leftSwipeSamples.length < 2) return;
+    const first = this.leftSwipeSamples[0]!;
+    const last = this.leftSwipeSamples[this.leftSwipeSamples.length - 1]!;
+    const dt = (last.t - first.t) / 1000;
+    if (dt < 0.05) return; // need a measurable window
+    const vx = (last.x - first.x) / dt;
+    const vy = (last.y - first.y) / dt;
+    const absVx = Math.abs(vx);
+    const absVy = Math.abs(vy);
+    if (absVx < SWIPE_VELOCITY && absVy < SWIPE_VELOCITY) return;
+    let kind: 'alt+tab' | 'alt+shift+tab' | 'ctrl+tab' | null = null;
+    if (absVx >= absVy) {
+      // Horizontal dominant
+      if (vx > SWIPE_VELOCITY) kind = 'alt+tab';            // swipe right
+      else if (vx < -SWIPE_VELOCITY) kind = 'alt+shift+tab'; // swipe left
+    } else {
+      if (vy < -SWIPE_VELOCITY) kind = 'ctrl+tab';           // swipe up
+    }
+    if (!kind) return;
+    if (this.fireShortcut(kind, tMs)) {
+      // Drain samples so we don't fire again on next frame from the same motion.
+      this.leftSwipeSamples = [];
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Helpers
+  // -------------------------------------------------------------------------
+
+  private fireShortcut(
+    kind: 'alt+tab' | 'alt+shift+tab' | 'ctrl+tab' | 'ctrl+c' | 'ctrl+v',
+    tMs: number,
+  ): boolean {
+    const cdKey = SHORTCUT_COOLDOWN_KEYS[kind];
+    if (!this.canFire(cdKey, tMs, COOLDOWNS_MS.SHORTCUT)) return false;
+    this.cooldown[cdKey] = tMs;
+    this.api.shortcut(kind).catch(noop);
+    return true;
+  }
+
+  private emitDragEnd(x: number, y: number): Promise<IntentAck> {
+    return this.api.dragEnd(x, y);
+  }
+
+  private canFire(key: CooldownKey, tMs: number, cooldownMs: number): boolean {
+    const last = this.cooldown[key];
+    if (last === undefined) return true;
+    return tMs - last >= cooldownMs;
+  }
+
+  /**
+   * Map a normalized webcam fingertip [0,1] inside the user's calibrated
+   * activeRect onto the full screen [0,1], with X mirroring (DEC-021).
+   *
+   * Without calibration: behaves identically to v2.7 — pure (1-x, y) mirror.
+   *
+   * With calibration: linearly remap (x, y) from [rect.x1, rect.x2] ×
+   * [rect.y1, rect.y2] to [0, 1] × [0, 1], clamp, then invert X to match the
+   * mirrored webcam display. Hand outside the rect → cursor pinned to the
+   * corresponding screen edge (clamp). The threshold gracefully handles
+   * degenerate calibrations (rect width or height < 0.01) by falling back to
+   * the mirror-only path so a bad save can't soft-lock the cursor.
+   */
+  private mapToScreen(x: number, y: number): { x: number; y: number } {
+    const cal = this.calibration;
+    if (!cal) {
+      return { x: 1 - x, y };
+    }
+    const { x1, y1, x2, y2 } = cal.activeRect;
+    const xw = x2 - x1;
+    const yw = y2 - y1;
+    if (xw < 0.01 || yw < 0.01) {
+      return { x: 1 - x, y };
+    }
+    const cx = clamp01((x - x1) / xw);
+    const cy = clamp01((y - y1) / yw);
+    return { x: 1 - cx, y: cy };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Module-private utilities
+// ---------------------------------------------------------------------------
+
+function clamp01(n: number): number {
+  if (Number.isNaN(n)) return 0;
+  if (n < 0) return 0;
+  if (n > 1) return 1;
+  return n;
+}
+
+function noop(err: unknown): void {
+  // Advisory FSM: dropped Intents are informational only (the main FSM is
+  // authoritative). We log at warn level WITHOUT including any payload field
+  // (privacy invariant — see module header).
+  if (err && typeof err === 'object' && 'message' in (err as Record<string, unknown>)) {
+    console.warn('IntentEmitter: api call failed');
+  } else {
+    console.warn('IntentEmitter: api call failed');
+  }
+}

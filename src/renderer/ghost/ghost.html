@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      Ghost overlay (TASK #v2.25). Tiny renderer for the always-on-top,
+      click-through, transparent BrowserWindow created by GhostOverlayWindow.
+      CSP mirrors the main renderer's so the global webRequest header filter
+      and the inline meta agree.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    />
+    <title>HandControl — Ghost</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        color: #e6f3ff;
+        font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
+        overflow: hidden;
+      }
+      /* Neon-bordered semitransparent panel — the BrowserWindow itself is
+         transparent, so we paint the panel chrome here. */
+      #ghost-panel {
+        position: fixed;
+        inset: 0;
+        background: rgba(10, 14, 26, 0.85);
+        border: 1px solid rgba(0, 230, 255, 0.7);
+        box-shadow: 0 0 12px rgba(0, 230, 255, 0.4) inset, 0 0 12px rgba(0, 230, 255, 0.3);
+        border-radius: 6px;
+        box-sizing: border-box;
+      }
+      #ghost-canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="ghost-panel">
+      <canvas id="ghost-canvas"></canvas>
+    </div>
+    <script type="module" src="./ghost-renderer.ts"></script>
+  </body>
+</html>

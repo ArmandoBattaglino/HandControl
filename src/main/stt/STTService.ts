@@ -1,0 +1,446 @@
+/**
+ * STTService — PRD §11.11. Voice dictation engine for HandControl.
+ *
+ * The ONE module in the codebase allowed to import `smart-whisper` (lint-enforced
+ * via `.eslintrc.cjs` no-restricted-imports rule). All offline transcription
+ * flows through this class.
+ *
+ * Lifecycle:
+ *   1. `init()` — locate the GGML model on disk, compute SHA-256, compare to
+ *      pinned hashes (MUST-S-08). On mismatch, refuse to load and surface a
+ *      categorized error. On missing file, do NOT throw — degrade gracefully:
+ *      mark unavailable, emit toast, future `stop()` calls return
+ *      `{success:false, error:'model_missing'}`.
+ *   2. `start()` — reset audio buffer, mark active.
+ *   3. `pushChunk(pcm)` — append Int16 PCM (16 kHz mono) to the buffer. Drops
+ *      chunks when not active (defense in depth — FSMReducer should never call
+ *      this outside DICTATING).
+ *   4. `stop()` — concat buffer → Float32Array [-1, 1] → smart-whisper
+ *      transcribe → forward transcript to `cb.injectText` (via OSController
+ *      paste-with-clipboard-restore). Emit `{success}` only on `cb.onResult`.
+ *   5. `dispose()` — free the model and clear references.
+ *
+ * Privacy invariants (MUST-S-04, MUST-S-05, DEC-016):
+ *   - The transcript NEVER appears in `console.log/info/warn/error` calls.
+ *   - The transcript is held in a single local variable, immediately handed to
+ *     `cb.injectText`, then nulled. No retention beyond the in-flight call.
+ *   - `cb.onResult` receives ONLY `{success, error?}` — error is a stable
+ *     CATEGORY string (`audio_too_short`, `model_missing`, `transcribe_failed`,
+ *     `model_load_failed`), NEVER a transcript fragment.
+ *   - PCM buffers are dropped on the floor at `dispose()` and after each
+ *     successful transcribe.
+ *
+ * Audio format: chunks arrive as ArrayBuffer of little-endian Int16 samples,
+ * 16 kHz mono. The reducer guarantees this contract upstream (`DICTATE_AUDIO_CHUNK`
+ * zod schema in `@shared/intents`). On stop, we concatenate all chunks into one
+ * Int16Array, then convert to Float32 in [-1, 1] for smart-whisper.
+ *
+ * Language: per Research A and the agent prompt, default `language: 'auto'` is
+ * mapped to smart-whisper's `language: undefined` (no override → autodetect).
+ * Italian + English mixing is supported by Whisper's multilingual base model.
+ */
+
+import { Whisper } from 'smart-whisper';
+import { app } from 'electron';
+import * as path from 'node:path';
+import * as fs from 'node:fs/promises';
+import * as crypto from 'node:crypto';
+
+/**
+ * Pinned SHA-256 hashes for the canonical ggml-* whisper.cpp models. The
+ * placeholder constant `__PENDING__` mirrors `scripts/fetch-mediapipe.mjs` —
+ * after first verified download the dev bakes the actual hash here. While
+ * pending, `init()` computes the hash, logs it once at warn level, and
+ * proceeds (Research A note: ship-and-pin pattern matches MediaPipe asset
+ * bootstrap).
+ */
+export const WHISPER_MODEL_HASHES = {
+  base: '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe',
+  small: '__PENDING__',
+} as const;
+
+export interface STTServiceOpts {
+  /**
+   * Override the model directory. If omitted, STTService searches in this
+   * order:
+   *   1. `<app.getPath('userData')>/whisper-models/`
+   *   2. `<process.resourcesPath>/app.asar.unpacked/whisper-models/` (packaged)
+   *   3. `<process.cwd()>/whisper-models/` (dev / repo root)
+   */
+  modelDir?: string;
+  model: 'base' | 'small';
+  /** 'auto' maps to whisper auto-detect (best for Italian + English mix). */
+  language: 'auto' | 'it' | 'en';
+}
+
+export interface STTServiceCallbacks {
+  /** Emitted on every dictation lifecycle completion. NEVER carries text. */
+  onResult: (result: { success: boolean; error?: string }) => void;
+  /** Wired to `OSController.pasteWithClipboardRestore`. */
+  injectText: (text: string) => Promise<void>;
+  /** Optional toast emitter — if omitted, missing-model warnings are console-only. */
+  onToast?: (toast: { level: 'info' | 'warn' | 'error'; message: string; durationMs?: number }) => void;
+}
+
+/** PCM is 16 kHz mono → 16000 samples per second; 0.5s = 8000 samples. */
+const MIN_SAMPLES = 8000;
+
+/**
+ * Hard cap on the in-flight audio buffer. 60 s of 16 kHz Int16 mono ≈ 1.92 MB.
+ * Any reasonable push-to-talk utterance fits comfortably under this cap; once
+ * exceeded we assume the renderer is wedged in DICTATING and force-stop to
+ * prevent unbounded main-process memory growth. Per SECURITY_AUDIT MEDIUM-2.
+ */
+const MAX_SAMPLES = 16000 * 60;
+
+/** Max raw transcript length we'll forward to OS paste — defense against
+ * runaway transcriptions. ~10k chars is many minutes of speech. */
+const MAX_TRANSCRIPT_CHARS = 10_000;
+
+/**
+ * Categorized failure reasons emitted via `cb.onResult.error`. Stable strings
+ * the renderer can switch on to surface localized messages.
+ */
+type STTErrorCode =
+  | 'model_missing'
+  | 'model_load_failed'
+  | 'model_hash_mismatch'
+  | 'audio_too_short'
+  | 'audio_too_long'
+  | 'transcribe_failed';
+
+export class STTService {
+  /** Loaded smart-whisper handle. Null when init failed or before init(). */
+  private whisper: Whisper | null = null;
+  /** True only when init succeeded. False when model was missing or hash mismatched. */
+  private modelReady = false;
+  /** Cached resolved path to the model file (set during init). */
+  private resolvedModelPath: string | null = null;
+  /** Why the model isn't ready, if applicable. */
+  private notReadyReason: STTErrorCode | null = null;
+
+  /** Audio assembly buffer — only appended while `active === true`. */
+  private chunks: Int16Array[] = [];
+  private active = false;
+  /** Running sample count across all queued chunks. Mirrors the audio cap. */
+  private bufferedSamples = 0;
+
+  /** Set once an in-flight transcribe is running so a second `stop()` in flight
+   * doesn't try to read a partial buffer. */
+  private transcribing = false;
+
+  constructor(
+    private readonly opts: STTServiceOpts,
+    private readonly cb: STTServiceCallbacks,
+  ) {}
+
+  /**
+   * Resolve and validate the model file. Returns without throwing if the file
+   * is missing — the service stays in a degraded `model_missing` state and
+   * each subsequent `stop()` reports the failure via `cb.onResult`.
+   *
+   * Throws ONLY for unexpected I/O errors that are not "file missing".
+   */
+  async init(): Promise<void> {
+    const modelPath = await this.resolveModelPath();
+    if (!modelPath) {
+      this.notReadyReason = 'model_missing';
+      this.modelReady = false;
+      this.emitToast('warn', 'Modello vocale assente — apri Impostazioni per scaricare', 4000);
+      console.warn(`[STTService] model file not found for '${this.opts.model}'; dictation disabled until model is installed`);
+      return;
+    }
+    this.resolvedModelPath = modelPath;
+
+    // SHA-256 verification (MUST-S-08).
+    let actualHash: string;
+    try {
+      actualHash = await this.sha256OfFile(modelPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'unknown';
+      console.error(`[STTService] failed to read model file for hash check: ${msg}`);
+      this.notReadyReason = 'model_load_failed';
+      this.modelReady = false;
+      return;
+    }
+
+    const pinned = WHISPER_MODEL_HASHES[this.opts.model];
+    if (pinned === '__PENDING__') {
+      console.warn(`[STTService] pinned hash for '${this.opts.model}' is __PENDING__; computed sha256=${actualHash}. Bake this into WHISPER_MODEL_HASHES to enable verification.`);
+    } else if (pinned !== actualHash) {
+      console.error(`[STTService] model hash mismatch for '${this.opts.model}': expected ${pinned}, got ${actualHash}`);
+      this.notReadyReason = 'model_hash_mismatch';
+      this.modelReady = false;
+      this.emitToast('error', 'File modello vocale corrotto — riscarica dalle Impostazioni', 6000);
+      // Per spec: throws integrity error WITHOUT loading the model.
+      throw new Error('whisper_model_hash_mismatch');
+    }
+
+    // Hash OK (or pending) — load the model.
+    try {
+      this.whisper = new Whisper(modelPath, { gpu: false });
+      // Eagerly load so first-dictation latency doesn't include cold model load.
+      await this.whisper.load();
+      this.modelReady = true;
+      this.notReadyReason = null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'unknown';
+      console.error(`[STTService] smart-whisper load failed: ${msg}`);
+      this.whisper = null;
+      this.modelReady = false;
+      this.notReadyReason = 'model_load_failed';
+      this.emitToast('error', 'Errore di caricamento del motore vocale', 5000);
+    }
+  }
+
+  /** Begin a new dictation — clears any leftover chunks and arms the buffer. */
+  start(): void {
+    this.chunks = [];
+    this.bufferedSamples = 0;
+    this.active = true;
+  }
+
+  /**
+   * Append an Int16 PCM chunk to the audio buffer. Silently drops if not
+   * active (defense in depth — FSMReducer should already gate this).
+   *
+   * The ArrayBuffer is shape-checked: byteLength must be even (Int16). Odd
+   * sizes are dropped with a warning to avoid corrupting the buffer.
+   */
+  pushChunk(pcm: ArrayBuffer): void {
+    if (!this.active) return;
+    if (!pcm || pcm.byteLength === 0) return;
+    if (pcm.byteLength % 2 !== 0) {
+      console.warn(`[STTService] dropping odd-byte PCM chunk (size=${pcm.byteLength})`);
+      return;
+    }
+    // Hard cap (SECURITY_AUDIT MEDIUM-2). If this chunk would push us over the
+    // 60 s envelope, drop it, force-stop the dictation, and surface the
+    // categorized failure. We NEVER log the chunk contents — only the size
+    // (defense in depth for MUST-S-04 / MUST-S-05).
+    const incomingSamples = pcm.byteLength / 2;
+    if (this.bufferedSamples + incomingSamples > MAX_SAMPLES) {
+      this.active = false;
+      this.chunks = [];
+      this.bufferedSamples = 0;
+      console.warn(
+        `[STTService] audio buffer exceeded ${MAX_SAMPLES} samples (60 s); force-stopping dictation`,
+      );
+      this.cb.onResult({ success: false, error: 'audio_too_long' });
+      return;
+    }
+    // Copy into our own Int16Array so the caller can recycle the underlying
+    // buffer without corrupting our pending audio.
+    const view = new Int16Array(pcm.slice(0));
+    this.chunks.push(view);
+    this.bufferedSamples += view.length;
+  }
+
+  /**
+   * End the dictation, transcribe, and inject. Emits `cb.onResult({success})`.
+   *
+   * Guarantees:
+   *   - `injectText` is called AT MOST ONCE per `stop()` invocation.
+   *   - On any failure path, `injectText` is NOT called.
+   *   - `onResult` is always called exactly once (success or failure).
+   *   - The transcript text never leaks via console or onResult.
+   */
+  async stop(): Promise<void> {
+    this.active = false;
+
+    // If init() never readied the model, fail fast with the categorized reason.
+    if (!this.modelReady || !this.whisper) {
+      const reason = this.notReadyReason ?? 'model_load_failed';
+      this.chunks = [];
+      this.bufferedSamples = 0;
+      this.cb.onResult({ success: false, error: reason });
+      return;
+    }
+
+    // Re-entrancy guard.
+    if (this.transcribing) {
+      this.cb.onResult({ success: false, error: 'transcribe_failed' });
+      return;
+    }
+
+    // Compute total samples; bail early if too short.
+    const totalSamples = this.chunks.reduce((acc, arr) => acc + arr.length, 0);
+    if (totalSamples < MIN_SAMPLES) {
+      this.chunks = [];
+      this.bufferedSamples = 0;
+      this.cb.onResult({ success: false, error: 'audio_too_short' });
+      return;
+    }
+
+    // Concatenate Int16 → single Float32 in [-1, 1].
+    const float = this.assembleFloat32(totalSamples);
+    // Drop chunks ASAP — we've consumed them.
+    this.chunks = [];
+    this.bufferedSamples = 0;
+
+    this.transcribing = true;
+    try {
+      // Privacy: this local is the ONLY in-process holder of the transcript.
+      // It is handed to `cb.injectText` and then nulled. We never log it.
+      const language = this.opts.language === 'auto' ? undefined : this.opts.language;
+      const task = await this.whisper.transcribe(float, {
+        language: language as string,
+        no_timestamps: true,
+        print_progress: false,
+        print_realtime: false,
+        print_special: false,
+        print_timestamps: false,
+        debug_mode: false,
+        suppress_blank: true,
+      });
+      const segments = await task.result;
+
+      // Smart-whisper returns an array of segments; concat their .text fields.
+      let composed: string | null = '';
+      for (const seg of segments) {
+        // Defensive: each segment has a `.text` field per smart-whisper d.ts.
+        composed += (seg as { text: string }).text;
+      }
+      composed = composed.trim();
+
+      if (composed.length === 0) {
+        composed = null;
+        this.cb.onResult({ success: false, error: 'transcribe_failed' });
+        return;
+      }
+
+      if (composed.length > MAX_TRANSCRIPT_CHARS) {
+        composed = composed.slice(0, MAX_TRANSCRIPT_CHARS);
+      }
+
+      try {
+        await this.cb.injectText(composed);
+      } finally {
+        // Null the local immediately so it cannot be retained by any closure.
+        composed = null;
+      }
+      this.cb.onResult({ success: true });
+    } catch (err) {
+      // CRITICAL: do not include the err message verbatim in onResult — the
+      // upstream contract (DEC-016) is category-only. We do log a short
+      // diagnostic to the main console (no transcript text can be in this
+      // stack since we never logged it).
+      const msg = err instanceof Error ? err.message : 'unknown';
+      console.error(`[STTService] transcribe failed: ${msg}`);
+      this.cb.onResult({ success: false, error: 'transcribe_failed' });
+    } finally {
+      this.transcribing = false;
+    }
+  }
+
+  /** Free the model and drop all references. Idempotent. */
+  async dispose(): Promise<void> {
+    this.active = false;
+    this.chunks = [];
+    this.bufferedSamples = 0;
+    if (this.whisper) {
+      try {
+        await this.whisper.free();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'unknown';
+        console.warn(`[STTService] dispose: whisper.free threw: ${msg}`);
+      }
+      this.whisper = null;
+    }
+    this.modelReady = false;
+  }
+
+  // ---- internals ----------------------------------------------------------
+
+  /**
+   * Try the configured `modelDir` first, then probe the standard locations.
+   * Returns the absolute path of the first existing file, or null.
+   */
+  private async resolveModelPath(): Promise<string | null> {
+    const fileName = `ggml-${this.opts.model}.bin`;
+    const candidates: string[] = [];
+
+    if (this.opts.modelDir) {
+      candidates.push(path.join(this.opts.modelDir, fileName));
+    }
+    // 1. userData
+    try {
+      candidates.push(path.join(app.getPath('userData'), 'whisper-models', fileName));
+    } catch {
+      // app may not be ready in tests; skip silently.
+    }
+    // 2. packaged asar.unpacked
+    if (process.resourcesPath) {
+      candidates.push(path.join(process.resourcesPath, 'app.asar.unpacked', 'whisper-models', fileName));
+    }
+    // 3. dev / repo root
+    candidates.push(path.join(process.cwd(), 'whisper-models', fileName));
+
+    for (const candidate of candidates) {
+      try {
+        await fs.access(candidate);
+        return candidate;
+      } catch {
+        // Try next candidate.
+      }
+    }
+    return null;
+  }
+
+  /** Stream the file into a SHA-256 hash without buffering the whole 140 MB. */
+  private async sha256OfFile(filePath: string): Promise<string> {
+    const hash = crypto.createHash('sha256');
+    const fh = await fs.open(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(64 * 1024);
+      let done = false;
+      while (!done) {
+        const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+        if (bytesRead === 0) {
+          done = true;
+        } else {
+          hash.update(buf.subarray(0, bytesRead));
+        }
+      }
+    } finally {
+      await fh.close();
+    }
+    return hash.digest('hex');
+  }
+
+  /**
+   * Concatenate all queued Int16 chunks into a single Float32Array and rescale
+   * to [-1, 1]. We build a fresh Float32Array sized exactly to totalSamples
+   * (no slack) so smart-whisper sees the precise audio.
+   */
+  private assembleFloat32(totalSamples: number): Float32Array {
+    const out = new Float32Array(totalSamples);
+    let offset = 0;
+    for (const chunk of this.chunks) {
+      for (let i = 0; i < chunk.length; i++) {
+        // Int16 range [-32768, 32767] → Float32 [-1, 1].
+        // `chunk[i]` is `number | undefined` under noUncheckedIndexedAccess;
+        // we know `i < chunk.length`, so coerce.
+        out[offset + i] = (chunk[i] ?? 0) / 32768;
+      }
+      offset += chunk.length;
+    }
+    return out;
+  }
+
+  private emitToast(level: 'info' | 'warn' | 'error', message: string, durationMs?: number): void {
+    if (this.cb.onToast) {
+      try {
+        const toast: { level: 'info' | 'warn' | 'error'; message: string; durationMs?: number } = {
+          level,
+          message,
+        };
+        if (durationMs !== undefined) toast.durationMs = durationMs;
+        this.cb.onToast(toast);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'unknown';
+        console.warn(`[STTService] toast emitter threw: ${msg}`);
+      }
+    }
+  }
+}

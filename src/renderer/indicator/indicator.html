@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      State indicator mini-overlay (Blocco 6 of cursor-control-and-state-indicator.md).
+      Tiny renderer for the always-on-top, click-through, transparent BrowserWindow
+      created by StateIndicatorWindow. CSP mirrors the main renderer's so the
+      global webRequest header filter and the inline meta agree.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    />
+    <title>HandControl — Indicator</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        color: #e6f3ff;
+        font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
+        overflow: hidden;
+      }
+      /* Neon-bordered semitransparent panel — the BrowserWindow itself is
+         transparent, so we paint the panel chrome here. */
+      #indicator {
+        position: fixed;
+        inset: 0;
+        margin: 4px;
+        background: rgba(10, 14, 26, 0.85);
+        border: 1px solid #00E5FF;
+        box-shadow: 0 0 10px rgba(0, 229, 255, 0.45);
+        border-radius: 6px;
+        box-sizing: border-box;
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        padding: 0 10px;
+        gap: 8px;
+        transition: border-color 120ms linear, box-shadow 120ms linear;
+      }
+      #dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: #00E5FF;
+        box-shadow: 0 0 6px currentColor;
+        flex-shrink: 0;
+      }
+      #text {
+        font-size: 12px;
+        font-weight: 600;
+        color: #00E5FF;
+        letter-spacing: 0.02em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      /* Paused amplification (Step 4 / minimize-control-fix.md):
+         pulsate the dot + border at ~2 Hz and bump font-size so the user
+         cannot miss the transition into PAUSED while the main HUD is
+         minimized. The BrowserWindow itself resizes to 280×80 from the
+         main process before this class is applied. */
+      body.paused #indicator {
+        animation: indicator-pulse 0.5s ease-in-out infinite alternate;
+      }
+      body.paused #dot {
+        width: 16px;
+        height: 16px;
+      }
+      body.paused #text {
+        font-size: 24px;
+      }
+      @keyframes indicator-pulse {
+        from { opacity: 0.6; }
+        to   { opacity: 1.0; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="indicator">
+      <span id="dot"></span>
+      <span id="text">Mani</span>
+    </div>
+    <script type="module" src="./indicator-renderer.ts"></script>
+  </body>
+</html>

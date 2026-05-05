@@ -1,0 +1,367 @@
+/* HandControl — Settings panel styles (PRD §11.18, TASK #54).
+ *
+ * Visual language matches the OverlayRenderer HUD: deep dark panel, neon
+ * cyan/magenta accents, monospace headings, glowing borders. Vanilla CSS only
+ * (no preprocessor, no CSS-in-JS) to keep renderer dependencies minimal.
+ *
+ * The panel is positioned fixed and centered. Its backdrop is a translucent
+ * full-screen layer; clicking it dismisses without saving. The panel itself
+ * stops propagation so clicks inside don't close it.
+ *
+ * pointer-events note: the settings panel intentionally captures pointer
+ * events (unlike the OverlayRenderer canvas) so the user can interact with
+ * sliders, toggles, etc.
+ */
+
+:root {
+  --hc-cyan: #00e5ff;
+  --hc-magenta: #ff2ec4;
+  --hc-amber: #ffb020;
+  --hc-bg-panel: rgba(8, 12, 22, 0.92);
+  --hc-bg-row: rgba(0, 229, 255, 0.05);
+  --hc-text: #e6f3ff;
+  --hc-text-dim: rgba(230, 243, 255, 0.6);
+  --hc-border: rgba(0, 229, 255, 0.45);
+  --hc-shadow: 0 0 24px rgba(0, 229, 255, 0.35);
+  --hc-mono: ui-monospace, "JetBrains Mono", Consolas, monospace;
+}
+
+#hc-settings-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 4, 10, 0.65);
+  backdrop-filter: blur(6px);
+  /* BUGFIX (v0.2.0 smoke): bumped from 1000 → 9999 so the panel always
+     renders above the overlay <canvas id="overlay"> (z-index 999) and any
+     wizard canvas drawing. Action-editor backdrop (below) is bumped to
+     10000 so it stacks on top of the settings panel itself. */
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--hc-mono);
+  color: var(--hc-text);
+}
+
+#hc-settings-panel {
+  width: 480px;
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--hc-bg-panel);
+  border: 1px solid var(--hc-border);
+  border-radius: 10px;
+  box-shadow: var(--hc-shadow);
+  padding: 22px 24px;
+}
+
+#hc-settings-panel h2 {
+  margin: 0 0 6px 0;
+  font-size: 16px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--hc-cyan);
+  text-shadow: 0 0 10px rgba(0, 229, 255, 0.6);
+}
+
+#hc-settings-panel .hc-subtitle {
+  font-size: 11px;
+  color: var(--hc-text-dim);
+  margin-bottom: 18px;
+}
+
+#hc-settings-panel .hc-section {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px dashed rgba(0, 229, 255, 0.18);
+}
+
+#hc-settings-panel .hc-section-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--hc-magenta);
+  margin-bottom: 8px;
+}
+
+#hc-settings-panel .hc-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  background: var(--hc-bg-row);
+  border-radius: 6px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+#hc-settings-panel .hc-field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--hc-bg-row);
+  border-radius: 6px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+#hc-settings-panel .hc-field label {
+  color: var(--hc-text-dim);
+  flex: 1;
+}
+
+#hc-settings-panel input[type="range"] {
+  flex: 1;
+  accent-color: var(--hc-cyan);
+}
+
+#hc-settings-panel input[type="checkbox"] {
+  accent-color: var(--hc-cyan);
+  width: 16px;
+  height: 16px;
+}
+
+#hc-settings-panel select {
+  background: rgba(0, 229, 255, 0.08);
+  color: var(--hc-text);
+  border: 1px solid var(--hc-border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-family: var(--hc-mono);
+  font-size: 12px;
+}
+
+#hc-settings-panel .hc-value {
+  color: var(--hc-cyan);
+  min-width: 48px;
+  text-align: right;
+}
+
+#hc-settings-panel .hc-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+#hc-settings-panel button {
+  background: rgba(0, 229, 255, 0.06);
+  color: var(--hc-cyan);
+  border: 1px solid var(--hc-border);
+  border-radius: 4px;
+  padding: 8px 16px;
+  font-family: var(--hc-mono);
+  font-size: 12px;
+  cursor: pointer;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  transition: background 0.15s, box-shadow 0.15s;
+}
+
+#hc-settings-panel button:hover {
+  background: rgba(0, 229, 255, 0.16);
+  box-shadow: 0 0 12px rgba(0, 229, 255, 0.45);
+}
+
+#hc-settings-panel button.hc-primary {
+  background: var(--hc-cyan);
+  color: #001018;
+  border-color: var(--hc-cyan);
+}
+
+#hc-settings-panel button.hc-primary:hover {
+  background: var(--hc-cyan);
+  box-shadow: 0 0 16px rgba(0, 229, 255, 0.7);
+}
+
+#hc-settings-panel button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+#hc-settings-panel .hc-download {
+  font-size: 11px;
+  padding: 4px 10px;
+}
+
+#hc-settings-panel .hc-download-status {
+  font-size: 11px;
+  color: var(--hc-amber);
+}
+
+/* ---- Tab bar (TASK #v2.71) -------------------------------------------- */
+#hc-settings-panel .hc-tab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 12px 0 6px 0;
+  padding: 0 0 6px 0;
+  border-bottom: 1px solid rgba(0, 229, 255, 0.18);
+}
+
+#hc-settings-panel .hc-tab-btn {
+  background: transparent;
+  color: var(--hc-text-dim);
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  padding: 6px 14px;
+  font-family: var(--hc-mono);
+  font-size: 11px;
+  cursor: pointer;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+#hc-settings-panel .hc-tab-btn:hover {
+  color: var(--hc-cyan);
+  background: rgba(0, 229, 255, 0.08);
+}
+
+#hc-settings-panel .hc-tab-btn-active {
+  color: var(--hc-cyan);
+  border-color: var(--hc-border);
+  background: rgba(0, 229, 255, 0.1);
+  box-shadow: 0 0 8px rgba(0, 229, 255, 0.25);
+}
+
+#hc-settings-panel .hc-tab-pane {
+  padding: 4px 0;
+}
+
+/* ---- BindingsTab table ----------------------------------------------- */
+#hc-settings-panel .hc-bindings-test-banner {
+  background: rgba(255, 176, 32, 0.12);
+  color: var(--hc-amber);
+  border: 1px solid rgba(255, 176, 32, 0.4);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+#hc-settings-panel .hc-bindings-header {
+  background: rgba(0, 229, 255, 0.1);
+  color: var(--hc-magenta);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+#hc-settings-panel .hc-bindings-row {
+  font-size: 11px;
+}
+
+#hc-settings-panel .hc-bindings-row > * {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#hc-settings-panel .hc-bindings-row-actions {
+  display: flex;
+  gap: 4px;
+}
+
+#hc-settings-panel .hc-bindings-row-actions button {
+  font-size: 10px;
+  padding: 3px 8px;
+}
+
+#hc-settings-panel .hc-bindings-params {
+  font-family: var(--hc-mono);
+  color: var(--hc-text-dim);
+}
+
+/* ---- ActionEditor modal ----------------------------------------------- */
+.hc-action-editor-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 4, 10, 0.65);
+  backdrop-filter: blur(6px);
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--hc-mono);
+  color: var(--hc-text);
+}
+
+.hc-action-editor {
+  width: 520px;
+  max-height: 80vh;
+  overflow-y: auto;
+  background: var(--hc-bg-panel);
+  border: 1px solid var(--hc-border);
+  border-radius: 10px;
+  box-shadow: var(--hc-shadow);
+  padding: 22px 24px;
+}
+
+.hc-action-editor h3 {
+  margin: 0 0 12px 0;
+  font-size: 14px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--hc-cyan);
+}
+
+.hc-action-editor-error {
+  background: rgba(255, 32, 32, 0.12);
+  color: #ff8888;
+  border: 1px solid rgba(255, 32, 32, 0.4);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin: 10px 0;
+  font-size: 12px;
+}
+
+.hc-action-editor input[type="text"],
+.hc-action-editor input[type="number"],
+.hc-action-editor textarea,
+.hc-action-editor select {
+  background: rgba(0, 229, 255, 0.08);
+  color: var(--hc-text);
+  border: 1px solid var(--hc-border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-family: var(--hc-mono);
+  font-size: 12px;
+}
+
+.hc-action-editor textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.hc-action-editor button {
+  background: rgba(0, 229, 255, 0.06);
+  color: var(--hc-cyan);
+  border: 1px solid var(--hc-border);
+  border-radius: 4px;
+  padding: 6px 12px;
+  font-family: var(--hc-mono);
+  font-size: 11px;
+  cursor: pointer;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.hc-action-editor button.hc-primary {
+  background: var(--hc-cyan);
+  color: #001018;
+  border-color: var(--hc-cyan);
+}
+
+.hc-action-editor .hc-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 14px;
+}

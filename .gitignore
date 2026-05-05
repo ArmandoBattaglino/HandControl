@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+release/
+.vite/
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Env files
+.env
+.env.*
+!.env.example
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Whisper models — too large; downloaded post-install via `npm run fetch-whisper`
+whisper-models/*.bin
+
+# MediaPipe assets — downloaded via `node scripts/fetch-mediapipe.mjs`
+assets/mediapipe/*.task
+
+# TypeScript build cache
+*.tsbuildinfo
+
+# Vitest / coverage
+coverage/
+.vitest-cache/

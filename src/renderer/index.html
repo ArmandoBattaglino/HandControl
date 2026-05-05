@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      CSP layer 1 (TASK #11). Layer 2 is injected by the main process via
+      webRequest.onHeadersReceived in src/main/index.ts. Both layers must stay
+      in sync — edit them together.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    />
+    <title>HandControl</title>
+    <style>
+      /* Renderer chrome — fullscreen, opaque-black behind the overlay so the
+         camera preview area looks intentional rather than transparent. The
+         OverlayRenderer canvas covers the viewport and is pointer-events:none
+         so it never steals input from underlying windows. */
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #02040a;
+        color: #e6f3ff;
+        font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
+        overflow: hidden;
+      }
+      #overlay {
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100vh;
+        pointer-events: none;
+        z-index: 5;
+      }
+      /* MIRROR (DEC-021, Feature 1): flip the visible webcam horizontally
+         (Zoom-style) so the user sees a mirror of themselves. The element is
+         currently display:none — only the canvas overlay is visible — but we
+         keep the transform so any future visible-camera path is mirrored
+         consistently with the canvas-side flip in OverlayRenderer. */
+      #cam {
+        display: none;
+        transform: scaleX(-1);
+      }
+      video {
+        transform: scaleX(-1);
+      }
+      #app { position: relative; z-index: 10; }
+    </style>
+  </head>
+  <body>
+    <canvas id="overlay"></canvas>
+    <video id="cam" hidden></video>
+    <div id="app"></div>
+    <script type="module" src="./AppRoot.ts"></script>
+  </body>
+</html>
