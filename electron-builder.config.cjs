@@ -12,18 +12,18 @@ module.exports = {
   },
   files: [
     'dist/**',
+    'bin/**',
     'package.json',
   ],
   asar: true,
   asarUnpack: [
     'node_modules/@nut-tree-fork/**',
-    'node_modules/smart-whisper/**',
     'dist/renderer/mp/**',
     'whisper-models/**',
-    // BUG-03 Round 8: the whisper UtilityProcess entry point must live on
-    // disk — utilityProcess.fork cannot load a script from inside app.asar.
-    'dist/main/whisper-utility.js',
-    'dist/main/whisper-utility.js.map',
+    // BUG-03 Round 9: STT engine is now whisper-cli.exe + DLLs spawned as
+    // a child process. They must live on disk (not inside app.asar) so
+    // child_process.spawn can find/execute them.
+    'bin/**',
   ],
   win: {
     target: [

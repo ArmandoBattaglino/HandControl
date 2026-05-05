@@ -1,11 +1,9 @@
 /* HandControl ESLint config.
  *
- * Enforces two architectural firewalls (per ARCHITECTURE.md §8.1, §8.2):
+ * Architectural firewalls:
  *   - Only src/main/os/OSController.ts may import @nut-tree-fork/nut-js.
- *   - Only src/main/stt/STTService.ts AND src/main/stt/whisper-worker.ts may
- *     import smart-whisper. The worker is allowed because BUG-03 (Step 4)
- *     moved the whisper.transcribe call into a dedicated Node Worker thread
- *     so a native crash inside whisper.cpp can't kill the main process.
+ *   - smart-whisper has been REMOVED (BUG-03 Round 9): STT now spawns
+ *     whisper-cli.exe as an OS subprocess instead of a native binding.
  * Plus a privacy guard (per CLAUDE.md / MUST-S-05): never console.log identifiers
  * named `transcript`, `pcm`, or `audio`.
  */
@@ -83,13 +81,11 @@ module.exports = {
       },
     },
     {
-      // STTService and whisper-utility are the only files allowed to import
-      // smart-whisper. BUG-03 Round 8: smart-whisper runs inside the
-      // whisper-utility entry point as a separate Electron UtilityProcess.
-      files: [
-        'src/main/stt/STTService.ts',
-        'src/main/stt/whisper-utility.ts',
-      ],
+      // STTService is the OS-control surface for the STT engine. After
+      // BUG-03 Round 9 it no longer imports smart-whisper (uses spawn);
+      // the override stays to keep nut-js and ipcRenderer firewalls
+      // explicit when this file is touched.
+      files: ['src/main/stt/STTService.ts'],
       rules: {
         'no-restricted-imports': ['error', {
           paths: [

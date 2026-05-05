@@ -44,11 +44,14 @@ git clone https://github.com/ArmandoBattaglino/HandControl
 cd HandControl
 npm install
 npm run fetch-mediapipe      # ~7.5 MB MediaPipe HandLandmarker (wasm + .task)
-npm run fetch-whisper        # ~140 MB Whisper base multilingual (ggml-base.bin)
+npm run fetch-whisper-tiny   # ~75 MB Whisper tiny multilingual (default)
+npm run fetch-whisper-bin    # ~4 MB whisper-cli.exe + DLLs (BUG-03 Round 9 STT engine)
 npm run dev                  # Vite renderer + esbuild main, HMR, launches Electron
 ```
 
-`npm run fetch-mediapipe` also runs automatically on `postinstall`, so the second command is only needed if you ever delete the assets. The Whisper model is opt-in (it's 140 MB) — without it, dictation gestures are recognized but transcription is skipped with a toast.
+`npm run fetch-mediapipe` runs automatically on `postinstall`. The Whisper model + binary are opt-in but required for dictation. Without them, dictation gestures are recognized but transcription is skipped with a toast.
+
+**STT engine:** dictation runs `bin/whisper-cli.exe` as an OS subprocess (BUG-03 Round 9 — replaced `smart-whisper` after persistent `STATUS_STACK_BUFFER_OVERRUN` crashes on Windows + Electron 30). `npm run fetch-whisper` still works for the larger `base`/`small` models if you want better quality once the engine is verified working.
 
 **First launch** auto-runs the 5-step calibration wizard (active rectangle → pinch threshold → open-palm radius → dominant hand → reference distance). Re-run anytime from **F2 → Calibrazione → Ricalibra**.
 

@@ -36,3 +36,6 @@ assets/mediapipe/*.task
 # Vitest / coverage
 coverage/
 .vitest-cache/
+
+# whisper.cpp prebuilt binaries (downloaded via npm run fetch-whisper-bin)
+bin/
