@@ -1,9 +1,47 @@
 # Bug #3 — Crash main process durante la dettatura (`STATUS_STACK_BUFFER_OVERRUN`)
 
-**Data:** 2026-05-05
+**Data apertura:** 2026-05-05
+**Stato:** **In test (Step 1 applicato) · 2026-05-05** — `electron-rebuild` di `smart-whisper` contro Electron 30 eseguito + log instrumentati. Da verificare con dogfood (causa più probabile: ABI mismatch).
 **Versione:** v0.2.0
 **Severità:** Alta (rompe completamente la dettatura)
 **Componenti:** `src/main/stt/STTService.ts`, native binding `smart-whisper`, modello whisper.cpp `ggml-base.bin`
+
+## Step già applicati (2026-05-05)
+
+1. **`@electron/rebuild` aggiunto** come devDependency, con script `npm run rebuild-native`.
+2. **`smart-whisper` ricompilato contro Electron 30** (`npx electron-rebuild -f -w smart-whisper` → "Rebuild Complete"). **Verificato in dogfood:** il rebuild da solo NON risolve. Crash riproducibile a `whisper_init_state` con audio breve (700 ms / 11200 samples). Conferma: la causa NON è ABI mismatch, è uno stack overrun reale dentro whisper.cpp.
+3. **Instrumentazione log** (`[bug03-stt]` + `[bug03-process]` + `[bug03-worker]`):
+   - `start()` logga il modello in uso e il `modelReady`.
+   - `stop()` logga in apertura `samples`, `float32Bytes`, `memRSS`. In chiusura `segments` count + `elapsedMs`. Nessun transcript / PCM / audio loggato.
+   - `process.on('exit'|'SIGTERM'|'SIGINT')` lasciano breadcrumb prima della terminazione.
+4. **Verifica opzioni transcribe**: pulite — niente `dtw` né `word_timestamps`. La causa §3.E del piano è esclusa.
+5. **Step 4 implementato — Worker thread con stack 16 MB:**
+   - `src/main/stt/whisper-worker.ts` — Worker dedicato che possiede l'handle smart-whisper. Riceve `init` / `transcribe` / `shutdown` via `parentPort`. Risponde con `ready` / `result` / `init-error` / `transcribe-error`. Privacy invariants intatti: il transcript esiste solo nel worker e viene posted ai segmenti `.text` (niente token IDs, niente PCM).
+   - `STTService.ts` — refactor: NON importa più `smart-whisper`. `init()` calcola SHA-256, poi spawna il Worker con `resourceLimits: { stackSizeMb: 16 }`. `stop()` invia il Float32 transferred (zero-copy) e attende `result`. `worker.on('exit')` con codice ≠ 0 → fail con `transcribe_failed` + null della reference (la prossima dettatura respawna un worker fresco).
+   - `esbuild.main.mjs` — secondo entry point per il worker (`dist/main/whisper-worker.js`).
+   - `WHISPER_MODEL_HASHES` mantiene la verifica SHA-256 nel main process (prima di passare il path al worker).
+   - **`.eslintrc.cjs`** — `whisper-worker.ts` aggiunto alla whitelist `smart-whisper` (firewall lint preservato).
+6. **Test:** 720/720 verdi. Nuovo test `BUG-03: worker crash mid-transcribe does NOT throw — main survives with transcribe_failed` simula `exit code 3221226505` durante una transcribe e verifica che STTService risponda con `transcribe_failed` invece di lasciar morire il processo.
+7. **Build:** `npm run build:main` produce sia `dist/main/index.js` che `dist/main/whisper-worker.js`. asarUnpack già copre `dist/main/**` per il packaging.
+
+## Conseguenza per l'utente
+
+Anche se il crash native dentro `whisper_init_state` / `whisper_full` rimane (lato whisper.cpp non possiamo fixarlo senza patchare la libreria), **il main process Electron sopravvive**. L'utente vede:
+- nessuna chiusura dell'app;
+- toast "Errore vocale, riprova" (via il flusso `cb.onResult({success:false, error:'transcribe_failed'})`);
+- la prossima dettatura ri-spawna un worker fresco e ritenta da capo.
+
+In pratica, il bug "rompe la dettatura saltuariamente" → diventa "qualche dettatura fallisce con errore visibile, ma l'app non muore mai". L'utente può continuare ad usare HandControl per cursore / click / shortcut anche dopo un crash worker.
+
+## Da fare se ANCHE il worker continua a crashare ad ogni dettatura
+
+Step ulteriori (in ordine di costo):
+- Provare modello `tiny` (download tramite `npm run fetch-whisper -- tiny`, hash pinning, switch in settings).
+- Patch upstream o vendor di smart-whisper / whisper.cpp con `/STACK:8388608` linker flag.
+- Re-spawn automatico di N tentativi (oggi è singolo: dopo crash, l'utente deve fare un altro PTT per ri-armare).
+
+---
+
 
 ## 1. Sintomo
 

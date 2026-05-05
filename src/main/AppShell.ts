@@ -961,6 +961,26 @@ export async function bootstrap(): Promise<void> {
     // Do not rethrow synchronously here — that would skip our cleanup.
     setTimeout(() => process.exit(1), 100);
   });
+
+  // BUG-03 instrumentation: log every exit/signal so a native crash
+  // (e.g. STATUS_STACK_BUFFER_OVERRUN inside whisper_full) leaves a
+  // breadcrumb. Native crashes bypass uncaughtException — they kill the
+  // process directly — so these `exit`/`SIGTERM` listeners are the last
+  // thing v8 can record.
+  if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+    process.on('exit', (code) => {
+      // eslint-disable-next-line no-console
+      console.error(`[bug03-process] exit code=${code}`);
+    });
+    process.on('SIGTERM', () => {
+      // eslint-disable-next-line no-console
+      console.error('[bug03-process] SIGTERM received');
+    });
+    process.on('SIGINT', () => {
+      // eslint-disable-next-line no-console
+      console.error('[bug03-process] SIGINT received');
+    });
+  }
   // Mirror the uncaughtException safety path for the async sibling. Without
   // this, an unhandled promise rejection in fire-and-forget OS actuation could
   // terminate the process (Node's --unhandled-rejections=throw default in

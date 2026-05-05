@@ -57,17 +57,30 @@ const preloadOpts = {
   outfile: resolve(__dirname, 'dist/preload/index.js'),
 };
 
+// BUG-03 (Step 4): whisper.transcribe runs in a dedicated Node Worker thread
+// with a maximised stack so STATUS_STACK_BUFFER_OVERRUN inside whisper_full /
+// whisper_init_state cannot kill the Electron main. The worker is bundled
+// separately as a standalone CJS file under dist/main/whisper-worker.js and
+// loaded by STTService via `new Worker(path.resolve(__dirname, 'whisper-worker.js'))`.
+/** @type {import('esbuild').BuildOptions} */
+const whisperWorkerOpts = {
+  ...baseOpts,
+  entryPoints: [resolve(__dirname, 'src/main/stt/whisper-worker.ts')],
+  outfile: resolve(__dirname, 'dist/main/whisper-worker.js'),
+};
+
 async function run() {
   if (watch) {
-    const [mainCtx, preloadCtx] = await Promise.all([
+    const [mainCtx, preloadCtx, workerCtx] = await Promise.all([
       context(mainOpts),
       context(preloadOpts),
+      context(whisperWorkerOpts),
     ]);
-    await Promise.all([mainCtx.watch(), preloadCtx.watch()]);
-    console.log('[esbuild] watching main + preload…');
+    await Promise.all([mainCtx.watch(), preloadCtx.watch(), workerCtx.watch()]);
+    console.log('[esbuild] watching main + preload + whisper-worker…');
   } else {
-    await Promise.all([build(mainOpts), build(preloadOpts)]);
-    console.log('[esbuild] main + preload built.');
+    await Promise.all([build(mainOpts), build(preloadOpts), build(whisperWorkerOpts)]);
+    console.log('[esbuild] main + preload + whisper-worker built.');
   }
 }
 

@@ -2,7 +2,10 @@
  *
  * Enforces two architectural firewalls (per ARCHITECTURE.md §8.1, §8.2):
  *   - Only src/main/os/OSController.ts may import @nut-tree-fork/nut-js.
- *   - Only src/main/stt/STTService.ts may import smart-whisper.
+ *   - Only src/main/stt/STTService.ts AND src/main/stt/whisper-worker.ts may
+ *     import smart-whisper. The worker is allowed because BUG-03 (Step 4)
+ *     moved the whisper.transcribe call into a dedicated Node Worker thread
+ *     so a native crash inside whisper.cpp can't kill the main process.
  * Plus a privacy guard (per CLAUDE.md / MUST-S-05): never console.log identifiers
  * named `transcript`, `pcm`, or `audio`.
  */
@@ -80,7 +83,9 @@ module.exports = {
       },
     },
     {
-      files: ['src/main/stt/STTService.ts'],
+      // STTService is allowed to import smart-whisper (legacy, kept while the
+      // worker-based path is hardened) AND the whisper-worker entry point.
+      files: ['src/main/stt/STTService.ts', 'src/main/stt/whisper-worker.ts'],
       rules: {
         'no-restricted-imports': ['error', {
           paths: [

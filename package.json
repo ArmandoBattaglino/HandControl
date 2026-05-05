@@ -14,6 +14,7 @@
     "start": "electron dist/main/index.js",
     "fetch-mediapipe": "node scripts/fetch-mediapipe.mjs",
     "fetch-whisper": "node scripts/fetch-whisper.mjs",
+    "rebuild-native": "electron-rebuild -f -w smart-whisper",
     "postinstall": "node scripts/fetch-mediapipe.mjs",
     "prepackage": "npm audit --omit=dev --audit-level=high",
     "package": "npm run prepackage && npm run build && electron-builder --win portable --x64 --config electron-builder.config.cjs",
@@ -30,6 +31,7 @@
     "zod": "^3.23.0"
   },
   "devDependencies": {
+    "@electron/rebuild": "^3.7.2",
     "@types/node": "^20.0.0",
     "@typescript-eslint/eslint-plugin": "^7.0.0",
     "@typescript-eslint/parser": "^7.0.0",

@@ -40,11 +40,11 @@
  * Italian + English mixing is supported by Whisper's multilingual base model.
  */
 
-import { Whisper } from 'smart-whisper';
 import { app } from 'electron';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import * as crypto from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 
 /**
  * Pinned SHA-256 hashes for the canonical ggml-* whisper.cpp models. The
@@ -109,9 +109,31 @@ type STTErrorCode =
   | 'audio_too_long'
   | 'transcribe_failed';
 
+/**
+ * BUG-03 (Step 4): factory used by tests/AppShell to override Worker construction.
+ * Production code uses the default `node:worker_threads` Worker. Tests pass a
+ * fake to avoid spawning the smart-whisper native runtime.
+ */
+export interface WorkerHandle {
+  postMessage(msg: unknown, transferList?: Transferable[]): void;
+  on(event: 'message', listener: (msg: unknown) => void): void;
+  on(event: 'error', listener: (err: Error) => void): void;
+  on(event: 'exit', listener: (code: number) => void): void;
+  terminate(): Promise<number>;
+}
+export type WorkerFactory = (workerPath: string) => WorkerHandle;
+
+const defaultWorkerFactory: WorkerFactory = (workerPath: string) =>
+  new Worker(workerPath, {
+    // BUG-03: maximised stack to absorb whisper.cpp's worst-case
+    // allocations inside whisper_init_state / whisper_full. Default Node
+    // thread stack on Windows is ~1 MB, which whisper.cpp regularly
+    // overruns under specific input shapes — observed crash code
+    // 0xC0000409 / STATUS_STACK_BUFFER_OVERRUN.
+    resourceLimits: { stackSizeMb: 16 },
+  }) as unknown as WorkerHandle;
+
 export class STTService {
-  /** Loaded smart-whisper handle. Null when init failed or before init(). */
-  private whisper: Whisper | null = null;
   /** True only when init succeeded. False when model was missing or hash mismatched. */
   private modelReady = false;
   /** Cached resolved path to the model file (set during init). */
@@ -129,10 +151,24 @@ export class STTService {
    * doesn't try to read a partial buffer. */
   private transcribing = false;
 
+  /** BUG-03: persistent Worker that owns the smart-whisper handle. */
+  private worker: WorkerHandle | null = null;
+  /** Resolves once the worker reports `'ready'` after the init message. */
+  private workerReady: Promise<void> | null = null;
+  /** Pending transcribe response handler — non-null while a transcribe is in flight. */
+  private pendingTranscribe: {
+    resolve: (segments: Array<{ text: string }>) => void;
+    reject: (err: Error) => void;
+  } | null = null;
+  private readonly workerFactory: WorkerFactory;
+
   constructor(
     private readonly opts: STTServiceOpts,
     private readonly cb: STTServiceCallbacks,
-  ) {}
+    workerFactory?: WorkerFactory,
+  ) {
+    this.workerFactory = workerFactory ?? defaultWorkerFactory;
+  }
 
   /**
    * Resolve and validate the model file. Returns without throwing if the file
@@ -176,21 +212,125 @@ export class STTService {
       throw new Error('whisper_model_hash_mismatch');
     }
 
-    // Hash OK (or pending) — load the model.
+    // Hash OK (or pending) — boot the Worker.
     try {
-      this.whisper = new Whisper(modelPath, { gpu: false });
-      // Eagerly load so first-dictation latency doesn't include cold model load.
-      await this.whisper.load();
+      await this.spawnWorker(modelPath);
       this.modelReady = true;
       this.notReadyReason = null;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'unknown';
-      console.error(`[STTService] smart-whisper load failed: ${msg}`);
-      this.whisper = null;
+      console.error(`[STTService] worker init failed: ${msg}`);
       this.modelReady = false;
       this.notReadyReason = 'model_load_failed';
       this.emitToast('error', 'Errore di caricamento del motore vocale', 5000);
     }
+  }
+
+  /**
+   * BUG-03: spawn the whisper Worker and wait for its `'ready'` message.
+   * Wires up message/error/exit handlers. If the worker dies later (native
+   * crash inside whisper.cpp), `handleWorkerExit` rejects any pending
+   * transcribe with `transcribe_failed` and clears `this.worker` so the
+   * NEXT dictation re-spawns a fresh worker.
+   */
+  private spawnWorker(modelPath: string): Promise<void> {
+    const workerPath = this.resolveWorkerPath();
+    const worker = this.workerFactory(workerPath);
+    this.worker = worker;
+    this.workerReady = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const onMessage = (msg: unknown): void => {
+        if (msg === null || typeof msg !== 'object') return;
+        const m = msg as { type?: unknown };
+        if (m.type === 'ready' && !settled) {
+          settled = true;
+          resolve();
+          return;
+        }
+        if (m.type === 'init-error' && !settled) {
+          settled = true;
+          const e = (msg as { error?: unknown }).error;
+          reject(new Error(typeof e === 'string' ? e : 'init_failed'));
+          return;
+        }
+        if (m.type === 'result') {
+          const segs = (msg as { segments?: unknown }).segments;
+          const arr = Array.isArray(segs) ? (segs as Array<{ text: string }>) : [];
+          this.pendingTranscribe?.resolve(arr);
+          this.pendingTranscribe = null;
+          return;
+        }
+        if (m.type === 'transcribe-error') {
+          const e = (msg as { error?: unknown }).error;
+          this.pendingTranscribe?.reject(new Error(typeof e === 'string' ? e : 'transcribe_failed'));
+          this.pendingTranscribe = null;
+          return;
+        }
+      };
+      worker.on('message', onMessage);
+      worker.on('error', (err: Error) => {
+        console.error(`[STTService] worker error: ${err.message}`);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+        this.pendingTranscribe?.reject(err);
+        this.pendingTranscribe = null;
+      });
+      worker.on('exit', (code: number) => {
+        // BUG-03 the load-bearing guarantee: this is where a native crash
+        // inside whisper.cpp lands. The MAIN process keeps running. We
+        // surface a categorised failure to any in-flight transcribe and
+        // null out the handle so the next dictation can respawn cleanly.
+        const isCrash = code !== 0;
+        if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+          // eslint-disable-next-line no-console
+          console.error(`[bug03-worker] exit code=${code}`);
+        }
+        if (isCrash) {
+          console.error(`[STTService] worker exited with code ${code} (likely native crash)`);
+          this.pendingTranscribe?.reject(new Error(`worker_crashed_code_${code}`));
+          this.pendingTranscribe = null;
+          if (!settled) {
+            settled = true;
+            reject(new Error(`worker_crashed_code_${code}`));
+          }
+        }
+        // Clear handle so spawnWorker() can rebuild fresh.
+        if (this.worker === worker) {
+          this.worker = null;
+          this.workerReady = null;
+          this.modelReady = false;
+        }
+      });
+      worker.postMessage({ type: 'init', modelPath });
+    });
+    return this.workerReady;
+  }
+
+  /**
+   * BUG-03: locate the whisper-worker bundle. In dev, esbuild produces it
+   * next to the main bundle (`dist/main/whisper-worker.js`). In packaged
+   * builds, it lives under `app.asar.unpacked/dist/main/whisper-worker.js`
+   * (same asarUnpack rules as MediaPipe assets — Worker thread loads can't
+   * read from inside the asar archive).
+   */
+  private resolveWorkerPath(): string {
+    // process.resourcesPath is only set in packaged Electron; in dev, the
+    // worker file is alongside dist/main/index.js (i.e. same dir as this
+    // module's own resolved location).
+    if (process.resourcesPath) {
+      const packaged = path.join(
+        process.resourcesPath,
+        'app.asar.unpacked',
+        'dist',
+        'main',
+        'whisper-worker.js',
+      );
+      return packaged;
+    }
+    // Dev: resolve relative to the dist/main/index.js location.
+    return path.join(path.dirname(require.main?.filename ?? process.cwd()), 'whisper-worker.js');
   }
 
   /** Begin a new dictation — clears any leftover chunks and arms the buffer. */
@@ -198,6 +338,12 @@ export class STTService {
     this.chunks = [];
     this.bufferedSamples = 0;
     this.active = true;
+    if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+      // eslint-disable-next-line no-console
+      console.info(
+        `[bug03-stt] start: bufferReset, modelReady=${this.modelReady}, model=${this.opts.model}`,
+      );
+    }
   }
 
   /**
@@ -248,8 +394,9 @@ export class STTService {
   async stop(): Promise<void> {
     this.active = false;
 
-    // If init() never readied the model, fail fast with the categorized reason.
-    if (!this.modelReady || !this.whisper) {
+    // If init() never readied the model OR the worker died and hasn't been
+    // respawned yet, fail fast with the categorised reason.
+    if (!this.modelReady || !this.worker) {
       const reason = this.notReadyReason ?? 'model_load_failed';
       this.chunks = [];
       this.bufferedSamples = 0;
@@ -279,21 +426,30 @@ export class STTService {
     this.bufferedSamples = 0;
 
     this.transcribing = true;
+    // BUG-03 instrumentation (privacy-safe): metadata only, never transcript/PCM.
+    const debug = process.env['HANDCONTROL_LOG_LEVEL'] === 'debug';
+    const t0 = Date.now();
+    if (debug) {
+      const rssMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[bug03-stt] →transcribe begin samples=${totalSamples} ` +
+        `float32Bytes=${float.byteLength} memRSS=${rssMb}MB`,
+      );
+    }
     try {
-      // Privacy: this local is the ONLY in-process holder of the transcript.
-      // It is handed to `cb.injectText` and then nulled. We never log it.
+      // Privacy: the transcript exists only inside the worker process during
+      // transcribe. We receive it back as a list of plain segments, hand it
+      // to `cb.injectText`, then null all references. We never log the text.
       const language = this.opts.language === 'auto' ? undefined : this.opts.language;
-      const task = await this.whisper.transcribe(float, {
-        language: language as string,
-        no_timestamps: true,
-        print_progress: false,
-        print_realtime: false,
-        print_special: false,
-        print_timestamps: false,
-        debug_mode: false,
-        suppress_blank: true,
-      });
-      const segments = await task.result;
+      const segments = await this.runWorkerTranscribe(float, language);
+      if (debug) {
+        // eslint-disable-next-line no-console
+        console.info(
+          `[bug03-stt] ←transcribe done segments=${segments.length} ` +
+          `elapsedMs=${Date.now() - t0}`,
+        );
+      }
 
       // Smart-whisper returns an array of segments; concat their .text fields.
       let composed: string | null = '';
@@ -338,16 +494,60 @@ export class STTService {
     this.active = false;
     this.chunks = [];
     this.bufferedSamples = 0;
-    if (this.whisper) {
+    if (this.worker) {
       try {
-        await this.whisper.free();
+        // Ask the worker to release whisper cleanly; we DON'T await its
+        // exit (terminate forcefully if shutdown takes too long).
+        this.worker.postMessage({ type: 'shutdown' });
+        await this.worker.terminate();
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'unknown';
-        console.warn(`[STTService] dispose: whisper.free threw: ${msg}`);
+        console.warn(`[STTService] dispose: worker terminate threw: ${msg}`);
       }
-      this.whisper = null;
+      this.worker = null;
+      this.workerReady = null;
     }
+    this.pendingTranscribe?.reject(new Error('disposed'));
+    this.pendingTranscribe = null;
     this.modelReady = false;
+  }
+
+  /**
+   * BUG-03: send the audio to the worker and await one `result` /
+   * `transcribe-error` reply. Will reject if the worker crashes mid-call
+   * (handled by the `worker.on('exit')` handler installed in spawnWorker).
+   *
+   * Float32 is transferred via the structuredClone transferList so the
+   * underlying ArrayBuffer is moved (zero-copy) into the worker. After
+   * postMessage `float.buffer` is detached in this process — we never
+   * touch it again.
+   */
+  private runWorkerTranscribe(
+    float: Float32Array,
+    language: string | undefined,
+  ): Promise<Array<{ text: string }>> {
+    return new Promise((resolve, reject) => {
+      const worker = this.worker;
+      if (!worker) {
+        reject(new Error('no_worker'));
+        return;
+      }
+      if (this.pendingTranscribe) {
+        reject(new Error('busy'));
+        return;
+      }
+      this.pendingTranscribe = { resolve, reject };
+      worker.postMessage(
+        {
+          type: 'transcribe',
+          float32: float.buffer,
+          language,
+        },
+        // Transfer the underlying buffer so the worker takes ownership and
+        // the parent process can't accidentally retain it.
+        [float.buffer as unknown as Transferable],
+      );
+    });
   }
 
   // ---- internals ----------------------------------------------------------

@@ -140,6 +140,8 @@ export class IntentEmitter {
 
   /** Cursor throttling: last `moveCursor()` emit time. */
   private lastMoveAt = 0;
+  /** BUG-01 regression debug — second-bucket of last sampled diagnostic log. */
+  private lastDebugSampleSec = -1;
 
   /** Drag bookkeeping. */
   private dragActive = false;
@@ -280,6 +282,28 @@ export class IntentEmitter {
   process(hands: ReadonlyArray<ClassifiedHand>, tMs: number): void {
     const right = hands.find((h) => h.hand === 'Right');
     const left = hands.find((h) => h.hand === 'Left');
+    // BUG-01 regression debug: sample once per second to figure out why the
+    // user is in HAND but no MOVE_CURSOR is reaching the main process.
+    // Possible explanations we want to discriminate:
+    //  - right hand absent (no MOVE_CURSOR by design)
+    //  - right hand present but classifier label != 'idle' (e.g. stuck pinch)
+    //  - mode stuck in DICTATING (cursor frozen by mode invariant)
+    // Defensive: `window` is undefined in Node test environments, hence the
+    // typeof guard. The flag itself is opt-OUT (default on when in browser).
+    if (
+      typeof window !== 'undefined' &&
+      (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false &&
+      Math.floor(tMs / 1000) !== this.lastDebugSampleSec
+    ) {
+      this.lastDebugSampleSec = Math.floor(tMs / 1000);
+      // eslint-disable-next-line no-console
+      console.info(
+        `[bug01-emitter] mode=${this.mode} ` +
+        `right=${right ? right.label : 'absent'} ` +
+        `left=${left ? left.label : 'absent'} ` +
+        `lastMoveAgo=${Math.floor(tMs - this.lastMoveAt)}ms`,
+      );
+    }
 
     // -----------------------------------------------------------------------
     // 0. Reclaim gesture (Blocco 5) — runs FIRST and unconditionally.
