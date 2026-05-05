@@ -430,6 +430,14 @@ export class STTService {
    */
   async stop(): Promise<void> {
     this.active = false;
+    if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+      const samples = this.chunks.reduce((a, c) => a + c.length, 0);
+      // eslint-disable-next-line no-console
+      console.info(
+        `[bug03-stt] stop: bufferedSamples=${samples} modelReady=${this.modelReady} ` +
+        `utility=${this.utility ? 'alive' : 'null'}`,
+      );
+    }
 
     // If init() never readied the model OR the utility died and hasn't been
     // respawned yet, fail fast with the categorised reason.

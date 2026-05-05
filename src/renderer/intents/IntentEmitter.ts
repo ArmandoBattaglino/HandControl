@@ -115,13 +115,15 @@ const CURSOR_THROTTLE_MS = 33; // ~30 Hz
 const SWIPE_WINDOW_MS = 300;
 const SWIPE_VELOCITY = 0.6; // normalized units / sec, dominant axis
 
-// BUG-03 Round 8d: double-fist toggle config.
-/** Total wall-clock window from first fist edge to the second fist edge. */
-const DOUBLE_FIST_WINDOW_MS = 700;
-/** Minimum fist hold (ms) for a fist edge to count — filters single-frame misclassifications. */
-const DOUBLE_FIST_MIN_HOLD_MS = 40;
-/** After a successful toggle, ignore further fist edges for this long so a still-held second fist doesn't immediately re-toggle. */
-const DOUBLE_FIST_TOGGLE_COOLDOWN_MS = 600;
+// BUG-03 Round 8d/8e: double-fist toggle config.
+/** Total wall-clock window from first fist rising-edge to second fist falling-edge. */
+const DOUBLE_FIST_WINDOW_MS = 1000;
+/** Minimum fist hold (ms) for each fist to count — filters MediaPipe flicker. */
+const DOUBLE_FIST_MIN_HOLD_MS = 100;
+/** Minimum gap (ms) between fist1 release and fist2 rising — too short = MediaPipe flicker. */
+const DOUBLE_FIST_MIN_GAP_MS = 50;
+/** After a successful toggle, ignore further fist edges for this long. */
+const DOUBLE_FIST_TOGGLE_COOLDOWN_MS = 1500;
 
 type HoldKey = GestureLabel | 'both_open' | 'left_fist';
 
@@ -198,24 +200,27 @@ export class IntentEmitter {
   /** Set true after the FIRST blocked fist hold so we toast once per session. */
   private dictationDisabledToastShown = false;
 
-  // ---- BUG-03 Round 8d: double-fist toggle for PTT --------------------------
-  // Replaces the "hold left fist" PTT model. The user must:
-  //   1. Show left fist briefly (≥40 ms = 1-2 frames so a single-frame
-  //      misclassification doesn't count).
-  //   2. Release the fist (left hand visible but NOT at `fist` label, OR
-  //      left hand absent).
-  //   3. Show left fist AGAIN within DOUBLE_FIST_WINDOW_MS of the FIRST fist.
-  // The same gesture toggles BOTH directions: idle → DICTATING and
-  // DICTATING → idle. This makes mid-dictation false positives much rarer
-  // (the user has to deliberately double-fist) and gives a clear, symmetric
-  // exit (no need to remember a different gesture).
-  /** Timestamp of the first fist edge in the current double-fist sequence. */
+  // ---- BUG-03 Round 8e: double-fist toggle for PTT --------------------------
+  // The toggle fires on the SECOND fist FALLING edge (so the user has fully
+  // released both fists), not on the second rising edge. This gives a
+  // cleaner "two distinct closures" signal that's much harder to trigger
+  // by accident from MediaPipe label flicker. Sequence:
+  //   1. fist1-rising  (first fist closed)
+  //   2. fist1-falling (first fist released — must have been held ≥ MIN_HOLD)
+  //   3. fist2-rising  (second fist closed — must come after MIN_GAP)
+  //   4. fist2-falling (second fist released → TOGGLE FIRED)
+  // The whole sequence must complete within DOUBLE_FIST_WINDOW_MS.
+  /** Phase of the FSM. Resets to 'idle' on timeout/cooldown. */
+  private fistPhase: 'idle' | 'fist1-down' | 'fist1-up' | 'fist2-down' = 'idle';
+  /** Timestamp of fist1 rising-edge (start of the sequence window). */
   private firstFistAt: number | null = null;
-  /** Timestamp the first fist was released (sequence resets if not refistted in time). */
+  /** Timestamp of fist1 falling-edge. Used for MIN_GAP check. */
   private firstFistReleasedAt: number | null = null;
+  /** Timestamp of fist2 rising-edge — used for MIN_HOLD check on fist2. */
+  private secondFistAt: number | null = null;
   /** Was the left hand at `fist` last frame? Used to detect rising edges. */
   private leftFistLastFrame = false;
-  /** Cooldown after a successful toggle so the still-held second fist isn't re-counted. */
+  /** Cooldown after a successful toggle so a still-held continuation doesn't re-toggle. */
   private dictateToggleCooldownUntil = 0;
 
   /** Wall time at which the current DICTATING session started; null when idle.
@@ -552,51 +557,79 @@ export class IntentEmitter {
    * resets to idle.
    */
   private handlePttHold(leftFist: boolean, tMs: number): void {
-    // Cooldown: ignore fist edges right after a toggle so a still-held
-    // second fist doesn't immediately re-fire.
+    const debug = (typeof window !== 'undefined' && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false);
+
+    // Cooldown after a successful toggle.
     if (tMs < this.dictateToggleCooldownUntil) {
       this.leftFistLastFrame = leftFist;
       return;
     }
 
-    // Detect rising/falling edges using the previous-frame snapshot.
     const fistRising = leftFist && !this.leftFistLastFrame;
     const fistFalling = !leftFist && this.leftFistLastFrame;
     this.leftFistLastFrame = leftFist;
 
-    // Window expiry — reset stale double-fist state.
+    // Window expiry — reset stale state.
     if (this.firstFistAt !== null && tMs - this.firstFistAt > DOUBLE_FIST_WINDOW_MS) {
+      if (debug) {
+        // eslint-disable-next-line no-console
+        console.info(`[bug03-ptt] window expired — reset (phase was ${this.fistPhase})`);
+      }
+      this.fistPhase = 'idle';
       this.firstFistAt = null;
       this.firstFistReleasedAt = null;
+      this.secondFistAt = null;
     }
 
     if (fistRising) {
-      if (this.firstFistAt === null) {
-        // First fist of a possible sequence.
+      if (this.fistPhase === 'idle') {
+        this.fistPhase = 'fist1-down';
         this.firstFistAt = tMs;
-        this.firstFistReleasedAt = null;
-      } else if (this.firstFistReleasedAt !== null
-                 && tMs - this.firstFistReleasedAt >= DOUBLE_FIST_MIN_HOLD_MS - 1) {
-        // Second fist within the window — TOGGLE FIRED.
-        this.firstFistAt = null;
-        this.firstFistReleasedAt = null;
-        this.dictateToggleCooldownUntil = tMs + DOUBLE_FIST_TOGGLE_COOLDOWN_MS;
-        this.fireDictateToggle(tMs);
+        if (debug) console.info(`[bug03-ptt] fist1-down at t=${tMs | 0}`);
+      } else if (this.fistPhase === 'fist1-up'
+                 && this.firstFistReleasedAt !== null
+                 && tMs - this.firstFistReleasedAt >= DOUBLE_FIST_MIN_GAP_MS) {
+        this.fistPhase = 'fist2-down';
+        this.secondFistAt = tMs;
+        if (debug) console.info(`[bug03-ptt] fist2-down at t=${tMs | 0}`);
+      } else if (debug) {
+        console.info(`[bug03-ptt] rising ignored (phase=${this.fistPhase})`);
       }
     } else if (fistFalling) {
-      // We require the first fist to have been held briefly before we
-      // count its release; otherwise a single-frame fist misclassification
-      // immediately followed by an idle frame would produce a "released"
-      // state with effectively zero hold and the next fist edge would
-      // count as the second tap.
-      if (this.firstFistAt !== null
-          && tMs - this.firstFistAt >= DOUBLE_FIST_MIN_HOLD_MS
-          && this.firstFistReleasedAt === null) {
+      if (this.fistPhase === 'fist1-down'
+          && this.firstFistAt !== null
+          && tMs - this.firstFistAt >= DOUBLE_FIST_MIN_HOLD_MS) {
+        this.fistPhase = 'fist1-up';
         this.firstFistReleasedAt = tMs;
-      } else if (this.firstFistAt !== null
-                 && tMs - this.firstFistAt < DOUBLE_FIST_MIN_HOLD_MS) {
-        // First fist was a flash-frame; don't count it as the first tap.
+        if (debug) {
+          console.info(`[bug03-ptt] fist1-up after ${tMs - this.firstFistAt | 0}ms hold`);
+        }
+      } else if (this.fistPhase === 'fist1-down') {
+        // Too short — not a real fist closure, reset.
+        if (debug) console.info(`[bug03-ptt] fist1 too short, reset`);
+        this.fistPhase = 'idle';
         this.firstFistAt = null;
+      } else if (this.fistPhase === 'fist2-down'
+                 && this.secondFistAt !== null
+                 && tMs - this.secondFistAt >= DOUBLE_FIST_MIN_HOLD_MS) {
+        // SECOND fist released after sufficient hold — TOGGLE FIRED.
+        if (debug) {
+          console.warn(
+            `[bug03-ptt] TOGGLE FIRED — full sequence ${tMs - (this.firstFistAt ?? tMs) | 0}ms`,
+          );
+        }
+        this.fistPhase = 'idle';
+        this.firstFistAt = null;
+        this.firstFistReleasedAt = null;
+        this.secondFistAt = null;
+        this.dictateToggleCooldownUntil = tMs + DOUBLE_FIST_TOGGLE_COOLDOWN_MS;
+        this.fireDictateToggle(tMs);
+      } else if (this.fistPhase === 'fist2-down') {
+        // Second fist was too short — go back to fist1-up so a re-press
+        // of fist2 can still complete the sequence.
+        if (debug) console.info(`[bug03-ptt] fist2 too short, retry`);
+        this.fistPhase = 'fist1-up';
+        this.secondFistAt = null;
       }
     }
   }
@@ -607,7 +640,8 @@ export class IntentEmitter {
    */
   private fireDictateToggle(tMs: number): void {
     if (this.mode === 'DICTATING') {
-      this.forceDictateStop(null);
+      // Toggle OFF — explicit toast so the user knows the dictation ended.
+      this.forceDictateStop('Dettatura disattivata');
       return;
     }
     // Master switch (BUG-03 round 7) — surface a one-time toast if disabled.
@@ -634,6 +668,18 @@ export class IntentEmitter {
     this.pttStartedAt = tMs;
     this.dictatingEntryRightTip = null;
     this.api.dictateStart().catch(noop);
+    // Toggle ON — explicit toast so the user knows dictation is active.
+    if (typeof this.api.showToast === 'function') {
+      try {
+        this.api.showToast({
+          level: 'info',
+          message: 'Dettatura attivata — doppio pugno per uscire',
+          durationMs: 2500,
+        });
+      } catch {
+        // Toast surface failure must not break the FSM.
+      }
+    }
   }
 
   /**

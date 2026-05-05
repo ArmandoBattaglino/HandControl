@@ -228,17 +228,21 @@ describe('IntentEmitter — drag', () => {
 // sequence is: fist (≥40 ms) → release → fist again, all within 700 ms.
 describe('IntentEmitter — PTT dictation (double-fist toggle)', () => {
   function pushDoubleFist(frames: ClassifiedHand[][], dt: number): void {
-    // First fist hold ~100 ms (3 frames at 33 ms).
-    for (let i = 0; i < 3; i++) {
+    // First fist hold ~150 ms (5 frames @ 33 ms ≥ MIN_HOLD 100ms).
+    for (let i = 0; i < 5; i++) {
       frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
     }
-    // Brief release (~66 ms = 2 frames).
-    for (let i = 0; i < 2; i++) {
+    // Brief release ~100 ms (3 frames ≥ MIN_GAP 50ms).
+    for (let i = 0; i < 3; i++) {
       frames.push([hand('idle', 'Left', { x: 0.2, y: 0.5 })]);
     }
-    // Second fist hold (~100 ms).
-    for (let i = 0; i < 3; i++) {
+    // Second fist hold ~150 ms.
+    for (let i = 0; i < 5; i++) {
       frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
+    }
+    // Second release — TOGGLE FIRES on this falling edge.
+    for (let i = 0; i < 2; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.2, y: 0.5 })]);
     }
     void dt;
   }

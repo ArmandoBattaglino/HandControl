@@ -324,20 +324,25 @@ describe('IntentEmitter.setPttSafety', () => {
     });
     const dt = 33;
     let t = 1000;
-    // BUG-03 Round 8d: enter DICTATING via double-fist instead of hold.
-    // First fist (3 frames ~100 ms).
-    for (let i = 0; i < 3; i++) {
+    // BUG-03 Round 8e: enter DICTATING via double-fist (toggle fires on
+    // fist2 FALLING). First fist hold (5 frames ~165 ms).
+    for (let i = 0; i < 5; i++) {
       e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
       t += dt;
     }
-    // Brief release (2 frames ~66 ms).
-    for (let i = 0; i < 2; i++) {
+    // Brief release (3 frames ~100 ms).
+    for (let i = 0; i < 3; i++) {
       e.process([hand('idle', 'Left', { x: 0.2, y: 0.5 })], t);
       t += dt;
     }
-    // Second fist — toggle fires.
-    for (let i = 0; i < 3; i++) {
+    // Second fist hold (5 frames).
+    for (let i = 0; i < 5; i++) {
       e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
+      t += dt;
+    }
+    // Second release — TOGGLE FIRES.
+    for (let i = 0; i < 2; i++) {
+      e.process([hand('idle', 'Left', { x: 0.2, y: 0.5 })], t);
       t += dt;
     }
     // Now in DICTATING. Drive ~1500 ms more (well past maxHoldMs=1000).
