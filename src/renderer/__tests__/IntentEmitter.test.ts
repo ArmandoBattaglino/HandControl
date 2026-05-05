@@ -267,6 +267,28 @@ describe('IntentEmitter — PTT dictation (double-fist toggle)', () => {
     expect((calls.dictateStop as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
   });
 
+  it('BUG-03 Round 8f: long-hold left fist EXITS DICTATING', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const dt = 33;
+    let t = 1000;
+    // Enter DICTATING with the standard double-fist sequence.
+    for (let i = 0; i < 5; i++) { e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t); t += dt; }
+    for (let i = 0; i < 3; i++) { e.process([hand('idle', 'Left', { x: 0.2, y: 0.5 })], t); t += dt; }
+    for (let i = 0; i < 5; i++) { e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t); t += dt; }
+    for (let i = 0; i < 2; i++) { e.process([hand('idle', 'Left', { x: 0.2, y: 0.5 })], t); t += dt; }
+    expect((calls.dictateStart as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect(e.getMode()).toBe('DICTATING');
+    // Now hold left fist continuously for > 1000 ms (~32 frames @ 33 ms).
+    for (let i = 0; i < 35; i++) {
+      e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
+      t += dt;
+    }
+    expect((calls.dictateStop as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect(e.getMode()).toBe('IDLE');
+  });
+
   it('a single fist hold (no release-and-refist) does NOT enter DICTATING', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);

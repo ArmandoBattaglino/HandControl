@@ -115,7 +115,12 @@ const CURSOR_THROTTLE_MS = 33; // ~30 Hz
 const SWIPE_WINDOW_MS = 300;
 const SWIPE_VELOCITY = 0.6; // normalized units / sec, dominant axis
 
-// BUG-03 Round 8d/8e: double-fist toggle config.
+// BUG-03 Round 8d/8e/8f: PTT toggle config.
+//
+// ENTER DICTATING: double-fist (left hand chiude, apre, chiude, apre).
+// EXIT DICTATING: long-hold left fist (≥ EXIT_HOLD_MS continuativi). Più
+// affidabile del double-fist asimmetrico osservato in dogfood. Le altre
+// uscite restano: double-pinch entrambe le mani, tasto Esc fisico.
 /** Total wall-clock window from first fist rising-edge to second fist falling-edge. */
 const DOUBLE_FIST_WINDOW_MS = 1000;
 /** Minimum fist hold (ms) for each fist to count — filters MediaPipe flicker. */
@@ -124,6 +129,8 @@ const DOUBLE_FIST_MIN_HOLD_MS = 100;
 const DOUBLE_FIST_MIN_GAP_MS = 50;
 /** After a successful toggle, ignore further fist edges for this long. */
 const DOUBLE_FIST_TOGGLE_COOLDOWN_MS = 1500;
+/** While DICTATING, holding the left fist for ≥ this many ms exits DICTATING. */
+const DICTATING_EXIT_HOLD_MS = 1000;
 
 type HoldKey = GestureLabel | 'both_open' | 'left_fist';
 
@@ -222,6 +229,14 @@ export class IntentEmitter {
   private leftFistLastFrame = false;
   /** Cooldown after a successful toggle so a still-held continuation doesn't re-toggle. */
   private dictateToggleCooldownUntil = 0;
+  /**
+   * BUG-03 Round 8f: continuous left-fist start time WHILE DICTATING. When
+   * `tMs - dictatingFistHoldStart >= DICTATING_EXIT_HOLD_MS`, exit. Reset to
+   * null on any frame where the left hand is NOT at `fist`. The hold
+   * timer is INDEPENDENT of the entry toggle's cooldown, so the user can
+   * exit immediately after entering by simply holding the fist for 1 s.
+   */
+  private dictatingFistHoldStart: number | null = null;
 
   /** Wall time at which the current DICTATING session started; null when idle.
    *  Reset on every fist-release transition AND on any safety-net STOP. */
@@ -433,6 +448,33 @@ export class IntentEmitter {
       // timer so a hand reappearance starts a fresh hold window. Inside
       // DICTATING we leave state intact and rely on the grace guard below.
       delete this.holdStart.left_fist;
+    }
+
+    // BUG-03 Round 8f — long-hold left-fist EXIT from DICTATING.
+    // Independent of the (asymmetric, dogfood-fragile) double-fist exit:
+    // if the user closes the left fist and holds it for ≥ 1 s while in
+    // dictation, exit. Resets to idle on any non-fist frame, so a brief
+    // false-positive fist won't fire it.
+    if (this.mode === 'DICTATING') {
+      if (leftFist) {
+        if (this.dictatingFistHoldStart === null) {
+          this.dictatingFistHoldStart = tMs;
+        } else if (tMs - this.dictatingFistHoldStart >= DICTATING_EXIT_HOLD_MS) {
+          if (typeof window !== 'undefined'
+              && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
+            // eslint-disable-next-line no-console
+            console.warn(
+              `[bug03-ptt] long-hold exit fired after ${tMs - this.dictatingFistHoldStart | 0}ms`,
+            );
+          }
+          this.dictatingFistHoldStart = null;
+          this.forceDictateStop('Dettatura disattivata');
+        }
+      } else {
+        this.dictatingFistHoldStart = null;
+      }
+    } else {
+      this.dictatingFistHoldStart = null;
     }
 
     // Just transitioned INTO DICTATING this frame? Snapshot the right
