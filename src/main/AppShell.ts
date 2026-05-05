@@ -316,15 +316,25 @@ export async function bootstrap(): Promise<void> {
   reducer.setSttHandle({
     start: () => {
       void ensureSttReady().then(
-        () => stt.start(),
+        () => {
+          // BUG-03 Round 12: defensive freshness check. The init promise
+          // can take 100-300ms (worst case: SHA-256 of base model + spawn
+          // pre-flight). If the user toggles OFF dictation before init
+          // completes, the renderer-side forceDictateStop emits dictate:stop
+          // immediately, but THIS .then() callback still runs after init
+          // resolves and would call stt.start() on a session the user has
+          // already abandoned — leaving STT in an active state nobody can
+          // see in the UI. Gate on the FSM state: only start the audio
+          // pipeline if we're still in DICTATING.
+          if (reducer.getState() === 'DICTATING') {
+            stt.start();
+          }
+        },
         () => {
           // BUG-03 round 6: if init fails, the FSMReducer has already
           // transitioned to DICTATING (it does so synchronously before
-          // calling stt.start()). Without an explicit cleanup, the FSM
-          // stays stuck in DICTATING until the user releases the fist —
-          // and during that window MOVE_CURSOR is rejected by mode_invariant.
-          // Force the reducer back to IDLE so the user keeps cursor control
-          // while the dictation simply fails with a toast.
+          // calling stt.start()). Force the reducer back to IDLE so the
+          // user keeps cursor control while the dictation fails with a toast.
           reducer.forceIdle('stt-init-failed');
         },
       );
