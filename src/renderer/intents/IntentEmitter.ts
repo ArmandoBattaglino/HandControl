@@ -381,10 +381,11 @@ export class IntentEmitter {
       this.lastDebugSampleSec = Math.floor(tMs / 1000);
       // eslint-disable-next-line no-console
       console.info(
-        `[bug01-emitter] mode=${this.mode} ` +
+        `[bug03-classifier] mode=${this.mode} ` +
         `right=${right ? right.label : 'absent'} ` +
         `left=${left ? left.label : 'absent'} ` +
-        `lastMoveAgo=${Math.floor(tMs - this.lastMoveAt)}ms`,
+        `fistHold=${this.dictatingFistHoldStart ? Math.floor(tMs - this.dictatingFistHoldStart) : 0}ms ` +
+        `palmHold=${this.dictatingOpenPalmHoldStart ? Math.floor(tMs - this.dictatingOpenPalmHoldStart) : 0}ms`,
       );
     }
 
@@ -736,11 +737,23 @@ export class IntentEmitter {
       }
       return;
     }
-    if (!this.canFire('DICTATE', tMs, COOLDOWNS_MS.DICTATE)) return;
+    if (!this.canFire('DICTATE', tMs, COOLDOWNS_MS.DICTATE)) {
+      if (typeof window !== 'undefined'
+          && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
+        // eslint-disable-next-line no-console
+        console.warn(`[bug03-toggle] dictateStart skipped — DICTATE cooldown`);
+      }
+      return;
+    }
     this.cooldown.DICTATE = tMs;
     this.mode = 'DICTATING';
     this.pttStartedAt = tMs;
     this.dictatingEntryRightTip = null;
+    if (typeof window !== 'undefined'
+        && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
+      // eslint-disable-next-line no-console
+      console.warn(`[bug03-toggle] →dictateStart emitted, mode=DICTATING`);
+    }
     this.api.dictateStart().catch(noop);
     // Toggle ON — explicit toast so the user knows dictation is active.
     if (typeof this.api.showToast === 'function') {
@@ -768,6 +781,13 @@ export class IntentEmitter {
    * escape baseline is cleared.
    */
   private forceDictateStop(reason: string | null): void {
+    if (typeof window !== 'undefined'
+        && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[bug03-toggle] forceDictateStop reason=${reason ?? 'natural'} prevMode=${this.mode}`,
+      );
+    }
     this.mode = 'IDLE';
     this.dictatingEntryRightTip = null;
     this.lastLeftHandSeenAt = null;

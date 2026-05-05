@@ -34,7 +34,7 @@
  *     previously crashed run (Research C insight #3).
  */
 
-import { app, BrowserWindow, session, ipcMain, dialog, shell, screen } from 'electron';
+import { app, BrowserWindow, session, ipcMain, dialog, shell, screen, globalShortcut } from 'electron';
 import * as path from 'node:path';
 import { IPC_RPC_CHANNELS, IPC_EVENT_CHANNELS, IPC_GHOST_CHANNELS } from '@shared/ipc-channels';
 import { IPCBridge } from './ipc/IPCBridge';
@@ -904,6 +904,39 @@ export async function bootstrap(): Promise<void> {
   const escOk = shortcutGuard.register();
   if (!escOk) {
     console.warn('[main] failed to register Escape global accelerator — panic hotkey unavailable');
+  }
+
+  // BUG-03 Round 8h: global F8 = "exit dictation" (gesture-independent
+  // escape route). When the FSM is in DICTATING, F8 forces it back to IDLE
+  // and emits a toast. When NOT in DICTATING, F8 is a no-op so it doesn't
+  // accidentally close the app. Esc remains the panic-quit (or in-DICTATING
+  // soft-exit) global key — F8 is purely the dictation escape.
+  try {
+    const f8Registered = globalShortcut.register('F8', () => {
+      if (reducer.getState() === 'DICTATING') {
+        if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+          // eslint-disable-next-line no-console
+          console.warn('[bug03-shortcut] F8 pressed while DICTATING → forceIdle');
+        }
+        reducer.forceIdle('f8-exit-dictation');
+        bridge.emitToast({
+          level: 'info',
+          message: 'Dettatura interrotta (F8)',
+          durationMs: 2000,
+        });
+      } else if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+        // eslint-disable-next-line no-console
+        console.info(
+          `[bug03-shortcut] F8 pressed but FSM=${reducer.getState()} → no-op`,
+        );
+      }
+    });
+    if (!f8Registered) {
+      console.warn('[main] failed to register F8 global accelerator');
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'unknown';
+    console.warn(`[main] F8 globalShortcut registration threw: ${msg}`);
   }
 
   // Window minimize / restore — driven by `settings.backgroundMode` (TASK #v2.21).

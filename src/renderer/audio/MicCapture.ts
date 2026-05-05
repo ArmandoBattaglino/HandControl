@@ -266,9 +266,23 @@ export class MicCapture {
     this.fallbackNode = node;
   }
 
+  /** Sample counter for the periodic chunk-dispatch log. */
+  private chunkLogCount = 0;
+
   /** Forward a PCM chunk to the IPC bridge. Errors are swallowed (and surfaced
    *  via onErrorCb) — we don't want one missed chunk to tear down dictation. */
   private dispatch(buf: ArrayBuffer): void {
+    // BUG-03: sample one log per ~10 chunks (~1 sec of audio) so the
+    // dogfood trace shows audio is flowing without flooding stdout.
+    this.chunkLogCount++;
+    if (this.chunkLogCount % 10 === 1
+        && typeof window !== 'undefined'
+        && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
+      // eslint-disable-next-line no-console
+      console.info(
+        `[bug03-mic] dispatch chunk #${this.chunkLogCount} bytes=${buf.byteLength}`,
+      );
+    }
     // BUG-03 Round 8c: compute RMS amplitude BEFORE the buffer is detached
     // by the IPC postMessage. We sample at most 256 evenly-spaced points to
     // keep cost negligible (a 1600-sample 100 ms chunk gives a 6:1 ratio).
