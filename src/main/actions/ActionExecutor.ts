@@ -88,6 +88,7 @@ import * as path from 'node:path';
 import type { ActionDescriptor } from '@shared/bindings';
 import type { OSController } from '../os/OSController';
 import type { ActionLogger, ActionErrorCode } from './ActionLogger';
+import type { ControlStateService } from '../control/ControlStateService';
 
 /**
  * Indirection over `electron.shell.openExternal` so unit tests don't have to
@@ -127,6 +128,18 @@ export interface ActionExecutorDeps {
   logger: ActionLogger;
   /** Optional toast emitter for user-visible failures. */
   onToast?: (toast: { level: 'info' | 'warn' | 'error'; message: string; durationMs?: number }) => void;
+  /**
+   * BUG-02 / Policy A — when supplied AND `controlState.getSource()` is
+   * MOUSE, every action is rejected before any side effect with
+   * `error: 'mouse_control_active'`. This closes the bypass that used to
+   * let custom binding actions (`click`, `shortcut`, `type_text`,
+   * `launch_app`, `open_url`, `macro`, `pause_toggle`, `ptt`, `system`)
+   * fire while the user was driving the cursor with the physical mouse.
+   *
+   * Optional for backward-compat with existing tests that build the
+   * executor without a ControlStateService.
+   */
+  controlState?: ControlStateService;
 }
 
 /** Public result shape for `execute()`. */
@@ -190,6 +203,20 @@ export class ActionExecutor {
    *                pass this; default 0.
    */
   async execute(action: ActionDescriptor, depth = 0): Promise<ActionResult> {
+    // BUG-02 / Policy A: hard gate at the entry point. When ControlSource is
+    // MOUSE no binding action runs — it would clash with the FSMReducer's
+    // own MOUSE gate (which now blocks every Intent except PANIC_EXIT) and
+    // would let a renderer-side BindingDispatcher dispatch reach the OS
+    // even though the user has clearly delegated control to the physical
+    // mouse. Logged + never throws + no side effect.
+    if (this.deps.controlState && this.deps.controlState.getSource() === 'MOUSE') {
+      if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+        // eslint-disable-next-line no-console
+        console.warn(`[bug02-action] gate kind=${action.kind} → blocked`);
+      }
+      this.deps.logger.log({ kind: action.kind, ok: false, errorCode: 'mouse_control_active' });
+      return { ok: false, error: 'mouse_control_active' };
+    }
     try {
       switch (action.kind) {
         case 'click':

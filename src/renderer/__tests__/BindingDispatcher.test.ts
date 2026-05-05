@@ -711,3 +711,71 @@ describe('BindingDispatcher — edge cases', () => {
     expect(d.__testCooldownMs()).toBe(350);
   });
 });
+
+// ---------------------------------------------------------------------------
+// BUG-02 / Policy A — ControlSource MOUSE gate (renderer-side defense in depth).
+// ---------------------------------------------------------------------------
+
+describe('BindingDispatcher — BUG-02 ControlSource MOUSE gate', () => {
+  it('does NOT call executeAction when currentSource = MOUSE', () => {
+    const exec = stubExec();
+    const dispatcher = new BindingDispatcher({ executeAction: exec.fn, cooldownMs: 0 });
+    const profile = makeProfile([
+      makeBinding({
+        id: 'b1',
+        gesture: 'scissors_close',
+        hand: 'R',
+        action: { kind: 'shortcut', keys: ['Ctrl', 'C'] },
+      }),
+    ]);
+    dispatcher.setProfile(profile);
+    dispatcher.setControlSource('MOUSE');
+    // First a non-matching frame to seed lastLabel.
+    dispatcher.process([hand('Right', 'idle', 0)], 0);
+    // Now the rising edge that would fire if we were in HAND.
+    dispatcher.process([hand('Right', 'scissors_close', 100)], 100);
+    expect(exec.fn).not.toHaveBeenCalled();
+  });
+
+  it('returning to HAND re-enables dispatch', () => {
+    const exec = stubExec();
+    const dispatcher = new BindingDispatcher({ executeAction: exec.fn, cooldownMs: 0 });
+    dispatcher.setProfile(
+      makeProfile([
+        makeBinding({
+          id: 'b1',
+          gesture: 'scissors_close',
+          hand: 'R',
+          action: { kind: 'shortcut', keys: ['Ctrl', 'C'] },
+        }),
+      ]),
+    );
+    dispatcher.setControlSource('MOUSE');
+    dispatcher.process([hand('Right', 'idle', 0)], 0);
+    dispatcher.process([hand('Right', 'scissors_close', 100)], 100);
+    expect(exec.fn).not.toHaveBeenCalled();
+    // Reclaim — back to HAND, drop the held label so next frame is a rising edge.
+    dispatcher.setControlSource('HAND');
+    dispatcher.process([hand('Right', 'idle', 200)], 200);
+    dispatcher.process([hand('Right', 'scissors_close', 300)], 300);
+    expect(exec.fn).toHaveBeenCalledTimes(1);
+  });
+
+  it('default currentSource is HAND (no setControlSource call needed for legacy tests)', () => {
+    const exec = stubExec();
+    const dispatcher = new BindingDispatcher({ executeAction: exec.fn, cooldownMs: 0 });
+    dispatcher.setProfile(
+      makeProfile([
+        makeBinding({
+          id: 'b1',
+          gesture: 'scissors_close',
+          hand: 'R',
+          action: { kind: 'shortcut', keys: ['Ctrl', 'C'] },
+        }),
+      ]),
+    );
+    dispatcher.process([hand('Right', 'idle', 0)], 0);
+    dispatcher.process([hand('Right', 'scissors_close', 100)], 100);
+    expect(exec.fn).toHaveBeenCalledTimes(1);
+  });
+});

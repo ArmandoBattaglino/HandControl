@@ -222,7 +222,11 @@ describe('SettingsV2 — mouseDetect (Blocco 1)', () => {
     expect(s.mouseDetect.enabled).toBe(true);
     expect(s.mouseDetect.movementThresholdPx).toBe(5);
     expect(s.mouseDetect.pollIntervalMs).toBe(100);
-    expect(s.mouseDetect.settleMs).toBe(50);
+    // BUG-01: settleMs default bumped 50 → 200, handModeThresholdPx 30 → 50,
+    // requiredStreak introduced with default 3.
+    expect(s.mouseDetect.settleMs).toBe(200);
+    expect(s.mouseDetect.handModeThresholdPx).toBe(50);
+    expect(s.mouseDetect.requiredStreak).toBe(5);
   });
 
   it('rejects movementThresholdPx < 1', () => {
@@ -390,5 +394,59 @@ describe('migrateSettings — fills new Blocco 1 fields with defaults', () => {
     expect(out.pttSafety.maxHoldMs).toBe(15000);
     expect(out.stateIndicator.showBanner).toBe(false);
     expect(out.stateIndicator.miniOverlayX).toBe(100);
+  });
+
+  // BUG-01: patch migration that lifts the legacy defaults to the new defaults.
+  // We detect the EXACT old default values (settleMs=50, handModeThresholdPx=30)
+  // and lift them in-place. Custom user overrides are preserved.
+  it('BUG-01 patch: legacy mouseDetect defaults lifted to new defaults', () => {
+    const v2WithOldDefaults = {
+      ...defaultSettingsV2(),
+      mouseDetect: {
+        enabled: true,
+        movementThresholdPx: 5,
+        pollIntervalMs: 100,
+        settleMs: 50,             // legacy default
+        handModeThresholdPx: 30,  // legacy default
+      },
+    };
+    const out = migrateSettings(v2WithOldDefaults);
+    expect(out.mouseDetect.settleMs).toBe(200);
+    expect(out.mouseDetect.handModeThresholdPx).toBe(50);
+    expect(out.mouseDetect.requiredStreak).toBe(5); // backfilled
+  });
+
+  it('BUG-01 patch: custom mouseDetect overrides preserved (not lifted)', () => {
+    const v2WithCustom = {
+      ...defaultSettingsV2(),
+      mouseDetect: {
+        enabled: true,
+        movementThresholdPx: 5,
+        pollIntervalMs: 100,
+        settleMs: 80,             // custom (not legacy default)
+        handModeThresholdPx: 25,  // custom
+        requiredStreak: 5,        // custom
+      },
+    };
+    const out = migrateSettings(v2WithCustom);
+    expect(out.mouseDetect.settleMs).toBe(80);
+    expect(out.mouseDetect.handModeThresholdPx).toBe(25);
+    expect(out.mouseDetect.requiredStreak).toBe(5);
+  });
+
+  it('BUG-01 patch: only legacy settleMs lifted, custom handModeThresholdPx preserved', () => {
+    const v2Mixed = {
+      ...defaultSettingsV2(),
+      mouseDetect: {
+        enabled: true,
+        movementThresholdPx: 5,
+        pollIntervalMs: 100,
+        settleMs: 50,             // legacy
+        handModeThresholdPx: 25,  // custom
+      },
+    };
+    const out = migrateSettings(v2Mixed);
+    expect(out.mouseDetect.settleMs).toBe(200); // lifted
+    expect(out.mouseDetect.handModeThresholdPx).toBe(25); // preserved
   });
 });

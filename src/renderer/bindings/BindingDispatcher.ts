@@ -112,8 +112,25 @@ export class BindingDispatcher {
     Right: null,
   };
 
+  /**
+   * BUG-02 / Policy A — current ControlSource as last reported by the main
+   * process via the IPC `control-source:changed` event. AppRoot pushes the
+   * value here through `setControlSource`. When 'MOUSE', `process(...)`
+   * skips dispatch entirely (defense-in-depth: the main ActionExecutor and
+   * FSMReducer also gate on ControlSource — this avoids the IPC roundtrip).
+   */
+  private currentSource: 'HAND' | 'MOUSE' = 'HAND';
+
   constructor(private readonly deps: BindingDispatcherDeps) {
     this.cooldownMs = deps.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+  }
+
+  /**
+   * Update the renderer-side cache of the active ControlSource. Idempotent.
+   * AppRoot calls this on every `control-source:changed` event from main.
+   */
+  setControlSource(source: 'HAND' | 'MOUSE'): void {
+    this.currentSource = source;
   }
 
   /**
@@ -161,6 +178,15 @@ export class BindingDispatcher {
   process(hands: ReadonlyArray<ClassifiedHand>, tMs: number): void {
     const profile = this.profile;
     if (!profile) {
+      this.advanceLastLabel(hands);
+      return;
+    }
+    // BUG-02 / Policy A: when ControlSource is MOUSE no binding fires.
+    // We still advance `lastLabel` so the rising-edge state machine doesn't
+    // accumulate phantom held gestures across the MOUSE→HAND boundary —
+    // when the user reclaims via double-pinch, the next frame is treated
+    // as if labels had been continuously updated.
+    if (this.currentSource === 'MOUSE') {
       this.advanceLastLabel(hands);
       return;
     }

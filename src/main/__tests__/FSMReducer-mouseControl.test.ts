@@ -111,32 +111,45 @@ describe('FSMReducer — Mouse Control gate (rejects)', () => {
   });
 });
 
-describe('FSMReducer — Mouse Control gate (allows)', () => {
+// BUG-02 / Policy A (2026-05-05): Hard gate completo in MOUSE mode.
+// Previously CLICK / SHORTCUT / DICTATE_* / PAUSE_TOGGLE passed through "as
+// explicit user acts". User report 2026-05-05 made it clear this UX was
+// confusing: in MOUSE the cursor is frozen, so a CLICK fires on whatever
+// pixel the cursor was parked at — never where the hand is pointing now.
+// New policy: only PANIC_EXIT (the global Esc safety hatch) bypasses the
+// MOUSE gate. Reclaim is the deliberate exit via SET_CONTROL_SOURCE RPC.
+describe('FSMReducer — Mouse Control gate (Policy A — hard block)', () => {
   beforeEach(() => {
     controlState.setSource('MOUSE', 'test');
   });
 
-  it('CLICK still fires while in MOUSE', async () => {
+  it('CLICK is blocked in MOUSE mode (Policy A)', async () => {
     const ack = await reducer.handleIntent({ type: 'CLICK', button: 'LEFT' });
-    expect(ack).toEqual({ ok: true });
-    expect(mocks.os.click).toHaveBeenCalledWith('LEFT');
+    expect(ack).toEqual({ ok: false, reason: 'mouse_control_active' });
+    expect(mocks.os.click).not.toHaveBeenCalled();
   });
 
-  it('SHORTCUT still fires while in MOUSE', async () => {
+  it('SHORTCUT is blocked in MOUSE mode (Policy A)', async () => {
     const ack = await reducer.handleIntent({ type: 'SHORTCUT', kind: 'ctrl+c' });
-    expect(ack).toEqual({ ok: true });
-    expect(mocks.os.sendShortcut).toHaveBeenCalledWith('ctrl+c');
+    expect(ack).toEqual({ ok: false, reason: 'mouse_control_active' });
+    expect(mocks.os.sendShortcut).not.toHaveBeenCalled();
   });
 
-  it('DICTATE_START still fires while in MOUSE (PTT is explicit)', async () => {
+  it('DICTATE_START is blocked in MOUSE mode (Policy A)', async () => {
     const ack = await reducer.handleIntent({ type: 'DICTATE_START' });
-    expect(ack).toEqual({ ok: true });
-    expect(mocks.stt.start).toHaveBeenCalled();
+    expect(ack).toEqual({ ok: false, reason: 'mouse_control_active' });
+    expect(mocks.stt.start).not.toHaveBeenCalled();
   });
 
-  it('PAUSE_TOGGLE still fires while in MOUSE', async () => {
+  it('PAUSE_TOGGLE is blocked in MOUSE mode (Policy A)', async () => {
     const ack = await reducer.handleIntent({ type: 'PAUSE_TOGGLE' });
+    expect(ack).toEqual({ ok: false, reason: 'mouse_control_active' });
+  });
+
+  it('PANIC_EXIT still fires in MOUSE mode (Esc is the global safety hatch)', async () => {
+    const ack = await reducer.handleIntent({ type: 'PANIC_EXIT' });
     expect(ack).toEqual({ ok: true });
+    expect(mocks.os.panicReleaseAll).toHaveBeenCalled();
   });
 });
 

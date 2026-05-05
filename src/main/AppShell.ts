@@ -221,7 +221,21 @@ export async function bootstrap(): Promise<void> {
     movementThresholdPx: initialSettingsForMonitor.mouseDetect.movementThresholdPx,
     settleMs: initialSettingsForMonitor.mouseDetect.settleMs,
     handModeThresholdPx: initialSettingsForMonitor.mouseDetect.handModeThresholdPx,
+    requiredStreak: initialSettingsForMonitor.mouseDetect.requiredStreak,
   });
+  if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+    // BUG-01: one-shot config dump at boot. Active settings drive the
+    // streak detector; logging them here makes it trivial to verify the
+    // user is testing with the expected defaults vs custom overrides.
+    // eslint-disable-next-line no-console
+    console.info(
+      `[bug01-config] poll=${initialSettingsForMonitor.mouseDetect.pollIntervalMs}ms ` +
+      `settle=${initialSettingsForMonitor.mouseDetect.settleMs}ms ` +
+      `thrMouse=${initialSettingsForMonitor.mouseDetect.movementThresholdPx} ` +
+      `thrHand=${initialSettingsForMonitor.mouseDetect.handModeThresholdPx} ` +
+      `streak=${initialSettingsForMonitor.mouseDetect.requiredStreak}`,
+    );
+  }
 
   // 6. FSMReducer. Receives `cursorMonitor` so EVERY successful MOVE_CURSOR
   // refreshes the monitor's settle baseline (non-throttled, vs the prior
@@ -307,6 +321,9 @@ export async function bootstrap(): Promise<void> {
     spawn: defaultSpawn,
     logger: actionLogger,
     onToast: (toast) => bridge.emitToast(toast),
+    // BUG-02 / Policy A: inject the controlState so the executor can
+    // refuse every action while the user is in MOUSE mode.
+    controlState,
   });
   // AREA v2-7 (TASK #v2.63): renderer-side BindingDispatcher dispatches
   // actions via the `action:execute` RPC. The handler zod-validates the
@@ -658,6 +675,15 @@ export async function bootstrap(): Promise<void> {
   // Send AFTER the bridge has a window; AppShell creates `win` above before
   // this block runs, so `win.webContents` is safe to address here.
   controlState.on('change', (payload: { source: ControlSource; previous: ControlSource; reason: string }) => {
+    if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+      // BUG-01 / BUG-02: every source flip is interesting. Log the FSM and
+      // window state to correlate flips with minimize/restore/focus events.
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[bug01-control] ${payload.previous}→${payload.source} reason=${payload.reason} ` +
+        `fsm=${currentFsm} winState=${win.isMinimized() ? 'min' : 'shown'}`,
+      );
+    }
     try {
       win.webContents.send(IPC_EVENT_CHANNELS.CONTROL_SOURCE_CHANGED, payload);
     } catch {
@@ -769,6 +795,27 @@ export async function bootstrap(): Promise<void> {
   bridge.emitFsmState = (state: string, previous: string, reason: string) => {
     originalEmitFsmState(state, previous, reason);
     currentFsm = state as FsmState;
+    // BUG-01 hotfix: while the FSM is in DICTATING or PAUSED the cursor
+    // MUST NOT be moved by HandControl (PRD §7 mode invariants — cursor is
+    // frozen). Therefore any OS-cursor delta observed by SystemCursorMonitor
+    // during those states cannot be a HandControl-emitted move and is also
+    // very unlikely to be a deliberate user mouse gesture (the user is
+    // dictating or has explicitly paused). Arming a long extended settle on
+    // entry to those states neutralises the spurious auto-detect that we
+    // observed in dogfood (e.g. `HAND→MOUSE reason=auto-detect fsm=DICTATING`).
+    // We refresh the window on any transition INTO DICTATING/PAUSED so a
+    // bounce out and back keeps the cursor frozen for the whole duration.
+    if (state === 'DICTATING' || state === 'PAUSED') {
+      // 60 s is well over the per-PTT cap (pttSafety.maxHoldMs default 30 s)
+      // and a typical pause is rarely longer. The window is one-shot — if
+      // the state lingers beyond this we'll have already exited and entered
+      // again, refreshing the window at each transition.
+      cursorMonitor.extendSettleOnce(60_000);
+    } else if (previous === 'DICTATING' || previous === 'PAUSED') {
+      // On exit, shorten the window to the regular post-resume budget so
+      // the user can reclaim mouse use immediately if needed.
+      cursorMonitor.extendSettleOnce(1_000);
+    }
     const next = computeIndicatorState(currentFsm, controlState.getSource());
     if (next !== lastIndicatorState) {
       const wasPrev = lastIndicatorState;
@@ -838,6 +885,13 @@ export async function bootstrap(): Promise<void> {
       ghost.setConfig(settings.ghostOverlay);
       ghost.open();
     }
+    // BUG-01: the per-note gap guard in SystemCursorMonitor.noteHandControlMove
+    // already covers the minimize→overlay transition: as soon as the renderer
+    // resumes pumping notes, the first one with `ageSinceLast > settleMs`
+    // arms an extended settle automatically. We deliberately do NOT add a
+    // preventive `extendSettleOnce` here — preventive extensions bias the
+    // monitor toward "always in settle", which masks legitimate physical
+    // mouse motion the user makes while the HUD is minimized.
   });
 
   // BUGFIX (Bug B — stuck-in-MOUSE after restore): during minimize, the
@@ -853,12 +907,20 @@ export async function bootstrap(): Promise<void> {
   //   2. Force ControlSource → HAND with reason 'window-restore'.
   //   3. Open a 2 s extended settle window so the user can begin moving their
   //      hand without a false MOUSE re-detection.
-  const resetForReclaim = (reason: string): void => {
+  // BUG-02 §4.4: split the reset into two flavors. Only the explicit
+  // RESTORE path forces ControlSource back to HAND. The plain FOCUS path
+  // (Alt+Tab, taskbar click) only re-baselines the cursor monitor — the
+  // user's MOUSE state is preserved, in line with DEC-016 / Blocco 5
+  // ("the only way out of MOUSE is the deliberate double-pinch reclaim").
+  const resetMonitorBaseline = (): void => {
     if (cursorMonitor.isRunning()) {
       cursorMonitor.stop();
       cursorMonitor.start();
     }
     cursorMonitor.extendSettleOnce(2000);
+  };
+  const resetForReclaim = (reason: string): void => {
+    resetMonitorBaseline();
     controlState.setSource('HAND', reason);
   };
 
@@ -871,19 +933,25 @@ export async function bootstrap(): Promise<void> {
       }
       if (action.closeGhost) ghost.close();
     }
+    if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+      console.info('[bug02-shell] restore → baseline + force HAND');
+    }
     resetForReclaim('window-restore');
   });
 
-  // Same reset on window focus (e.g. user clicked the taskbar icon, or
-  // Alt+Tab brought the app forward without an explicit minimize/restore
-  // cycle). Debounced so a single user action that fires multiple focus
-  // events in rapid succession only runs the reset once.
+  // Plain focus events (Alt+Tab, taskbar click, click in HUD) — only
+  // re-baseline the monitor. Do NOT force HAND: that would silently
+  // bypass the reclaim gesture and let the user unknowingly leave MOUSE
+  // mode (BUG-02 dogfood evidence: `MOUSE→HAND reason=window-focus`).
   let lastFocusResetAt = 0;
   win.on('focus', () => {
     const now = Date.now();
     if (now - lastFocusResetAt < 500) return;
     lastFocusResetAt = now;
-    resetForReclaim('window-focus');
+    if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
+      console.info('[bug02-shell] focus → baseline only (no force HAND)');
+    }
+    resetMonitorBaseline();
   });
 
   // Process-level safety hooks (Research C insight #2).

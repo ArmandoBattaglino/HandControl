@@ -59,6 +59,15 @@ export class FSMReducer implements IntentHandler {
   private state: FsmState = 'IDLE';
   private lastIntentTime: Partial<Record<Intent['type'], number>> = {};
   private stt: SttHandle | null = null;
+  /**
+   * BUG-02 / Policy A — toast deduplication. Set true on the first Intent
+   * that the MOUSE gate rejects in a given MOUSE session, reset to false
+   * on every flip back to HAND. The user gets ONE toast per MOUSE-session
+   * explaining how to reclaim, not one per blocked gesture (which would
+   * spam the HUD given that the renderer keeps emitting at ~30 Hz).
+   */
+  private mouseGateToastShownInSession = false;
+  private readonly debug = process.env['HANDCONTROL_LOG_LEVEL'] === 'debug';
 
   constructor(
     private readonly os: OSController,
@@ -88,7 +97,17 @@ export class FSMReducer implements IntentHandler {
      * makes slow, frame-by-frame hand motions (Step 2 / minimize-control-fix).
      */
     private readonly cursorMonitor?: CursorMonitorHandle,
-  ) {}
+  ) {
+    // BUG-02: reset the per-session toast latch every time we ENTER MOUSE
+    // mode so the user gets exactly one "mouse active" toast per session.
+    if (controlState) {
+      controlState.on('change', (payload) => {
+        if (payload.source === 'MOUSE') {
+          this.mouseGateToastShownInSession = false;
+        }
+      });
+    }
+  }
 
   /** Inject the STT handle. Called by AppShell after STTService is constructed. */
   setSttHandle(stt: SttHandle | null): void {
@@ -118,20 +137,47 @@ export class FSMReducer implements IntentHandler {
       return { ok: false, reason: 'paused' };
     }
 
-    // Mouse Control gate (Blocco 4 — Step 12). When the user is driving the
-    // cursor with a physical pointer, suppress every Intent that would move
-    // the cursor or hold a drag. CLICK / SHORTCUT / DICTATE_* are unaffected:
-    // a pinch-to-click is an explicit user act and is allowed to fire even
-    // while the mouse is steering. The renderer's reclaim gesture (Blocco 5)
-    // is the only way out of MOUSE; it goes through the SET_CONTROL_SOURCE
-    // RPC, NOT through this reducer.
+    // BUG-02 / Policy A (decision 2026-05-05): hard gate in MOUSE mode.
+    // When the user is driving the cursor with a physical pointer, NO hand
+    // gesture produces a side effect — neither cursor moves, nor clicks,
+    // nor shortcuts, nor dictation, nor pause toggles. The ONLY way out of
+    // MOUSE is the double-pinch reclaim, which goes through the
+    // SET_CONTROL_SOURCE RPC and NEVER reaches this reducer.
+    //
+    // Why everything is blocked (not just cursor-moving Intents):
+    //   - Previous design let CLICK pass "as an explicit user act". In
+    //     practice, while in MOUSE the cursor is FROZEN at wherever the
+    //     auto-detect last left it — so a CLICK fires on an arbitrary
+    //     screen pixel, not where the user's hand is pointing. To the user
+    //     this looks like "clicks don't work" (BUG-02 dogfood evidence).
+    //   - PANIC_EXIT (Esc) MUST always pass — it's the global safety hatch.
     if (this.controlState && this.controlState.getSource() === 'MOUSE') {
-      if (
-        intent.type === 'MOVE_CURSOR' ||
-        intent.type === 'DRAG_START' ||
-        intent.type === 'DRAG_END'
-      ) {
+      if (intent.type !== 'PANIC_EXIT') {
+        if (this.debug) {
+          // eslint-disable-next-line no-console
+          console.warn(
+            `[bug02-fsm] gate kind=${intent.type} state=${this.state} → blocked`,
+          );
+        }
+        // Emit toast ONCE per MOUSE session so the user understands why
+        // their gestures are being ignored.
+        if (!this.mouseGateToastShownInSession) {
+          this.mouseGateToastShownInSession = true;
+          if (this.debug) {
+            // eslint-disable-next-line no-console
+            console.warn('[bug02-toast] EMIT mouse-active toast');
+          }
+          this.bridge.emitToast({
+            level: 'warn',
+            message: 'Mouse attivo — fai doppio-pinch su entrambe le mani per riprendere',
+            durationMs: 4000,
+          });
+        }
         return { ok: false, reason: 'mouse_control_active' };
+      }
+      if (this.debug) {
+        // eslint-disable-next-line no-console
+        console.warn(`[bug02-fsm] gate kind=${intent.type} → ALLOWED (panic exception)`);
       }
     }
 
@@ -285,13 +331,16 @@ export class FSMReducer implements IntentHandler {
       }
 
       case 'PAUSE_TOGGLE': {
+        // PAUSE temporarily disabled by user request (2026-05-05). All
+        // sources of PAUSE_TOGGLE (both-palms gesture, minimize handler,
+        // tray menu, `pause_toggle` action binding) converge here, so
+        // turning this into a no-op switches the whole feature off in one
+        // place without having to scrub each trigger. If we somehow find
+        // ourselves already in PAUSED (legacy persisted state, race), we
+        // exit it and release any held modifier so the user is never stuck.
         if (this.state === 'PAUSED') {
-          this.transition('IDLE', 'unpause');
-        } else {
-          // Belt-and-braces: clear any modifier or mouse-button held when we
-          // entered the pause. Per PRD §7 reducer side effects (entry to PAUSED).
           await this.os.panicReleaseAll();
-          this.transition('PAUSED', 'pause');
+          this.transition('IDLE', 'unpause-disabled');
         }
         return { ok: true };
       }

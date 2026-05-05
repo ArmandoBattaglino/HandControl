@@ -291,51 +291,38 @@ describe('FSMReducer — dictation', () => {
 
 // ---- PAUSE_TOGGLE -------------------------------------------------------
 
-describe('FSMReducer — pause', () => {
-  it('PAUSE_TOGGLE from IDLE → PAUSED, calls panicReleaseAll', async () => {
-    const r = await reducer.handleIntent({ type: 'PAUSE_TOGGLE' });
-    expect(r).toEqual({ ok: true });
-    expect(reducer.getState()).toBe('PAUSED');
-    expect(mocks.os.panicReleaseAll).toHaveBeenCalledTimes(1);
-    expect(mocks.bridge.emitFsmState).toHaveBeenCalledWith('PAUSED', 'IDLE', 'pause');
-  });
-
-  it('PAUSED rejects all Intents except PAUSE_TOGGLE / PANIC_EXIT', async () => {
-    await reducer.handleIntent({ type: 'PAUSE_TOGGLE' });
-    expect(reducer.getState()).toBe('PAUSED');
-
-    const rejected: Intent[] = [
-      { type: 'MOVE_CURSOR', x: 0.5, y: 0.5 },
-      { type: 'CLICK', button: 'LEFT' },
-      { type: 'DRAG_START', x: 0.5, y: 0.5 },
-      { type: 'DRAG_END', x: 0.5, y: 0.5 },
-      { type: 'SHORTCUT', kind: 'alt+tab' },
-      { type: 'DICTATE_START' },
-      { type: 'DICTATE_STOP' },
-    ];
-    for (const intent of rejected) {
-      const r = await reducer.handleIntent(intent);
-      expect(r).toEqual({ ok: false, reason: 'paused' });
-    }
-    expect(mocks.os.moveCursor).not.toHaveBeenCalled();
-    expect(mocks.os.click).not.toHaveBeenCalled();
-    expect(mocks.os.dragStart).not.toHaveBeenCalled();
-  });
-
-  it('PAUSE_TOGGLE from PAUSED → IDLE (resume)', async () => {
-    // Skip cooldown by using two reducers in sequence; here we have to
-    // simulate cooldown elapsed. The cooldown for PAUSE is 1500 ms.
-    // We exploit performance.now to advance — easier: spy and bump.
-    const realNow = performance.now;
-    let t = 1_000_000;
-    vi.spyOn(performance, 'now').mockImplementation(() => t);
-    await reducer.handleIntent({ type: 'PAUSE_TOGGLE' });
-    expect(reducer.getState()).toBe('PAUSED');
-    t += 2000; // exceed 1500ms cooldown
+// PAUSE feature temporarily disabled by user request (2026-05-05).
+// PAUSE_TOGGLE is now a no-op at the FSMReducer level — all upstream
+// triggers (both-palms gesture, minimize handler, tray, action binding)
+// still emit the Intent but the reducer ignores it.
+describe('FSMReducer — pause (DISABLED, no-op)', () => {
+  it('PAUSE_TOGGLE from IDLE is a no-op (state stays IDLE, no panicReleaseAll)', async () => {
     const r = await reducer.handleIntent({ type: 'PAUSE_TOGGLE' });
     expect(r).toEqual({ ok: true });
     expect(reducer.getState()).toBe('IDLE');
-    vi.spyOn(performance, 'now').mockImplementation(realNow);
+    expect(mocks.os.panicReleaseAll).not.toHaveBeenCalled();
+    expect(mocks.bridge.emitFsmState).not.toHaveBeenCalledWith(
+      'PAUSED',
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it('PAUSE_TOGGLE never transitions the FSM to PAUSED', async () => {
+    await reducer.handleIntent({ type: 'PAUSE_TOGGLE' });
+    await reducer.handleIntent({ type: 'PAUSE_TOGGLE' });
+    await reducer.handleIntent({ type: 'PAUSE_TOGGLE' });
+    expect(reducer.getState()).not.toBe('PAUSED');
+  });
+
+  it('cursor / click / shortcut / dictate continue to fire after a PAUSE_TOGGLE', async () => {
+    await reducer.handleIntent({ type: 'PAUSE_TOGGLE' });
+    const r1 = await reducer.handleIntent({ type: 'MOVE_CURSOR', x: 0.5, y: 0.5 });
+    expect(r1).toEqual({ ok: true });
+    const r2 = await reducer.handleIntent({ type: 'CLICK', button: 'LEFT' });
+    expect(r2).toEqual({ ok: true });
+    expect(mocks.os.moveCursor).toHaveBeenCalled();
+    expect(mocks.os.click).toHaveBeenCalled();
   });
 });
 
@@ -351,7 +338,7 @@ describe('FSMReducer — panic', () => {
     );
   });
 
-  it('PANIC_EXIT works even from PAUSED (pause does not gate panic)', async () => {
+  it('PANIC_EXIT works even after a PAUSE_TOGGLE (which is now a no-op)', async () => {
     await reducer.handleIntent({ type: 'PAUSE_TOGGLE' });
     const r = await reducer.handleIntent({ type: 'PANIC_EXIT' });
     expect(r).toEqual({ ok: true });

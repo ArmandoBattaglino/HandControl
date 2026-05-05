@@ -606,3 +606,74 @@ describe('ActionExecutor — log privacy invariant (cross-kind)', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// BUG-02 / Policy A — ControlSource MOUSE gate.
+// Every action kind must be refused without side effect when the gate is on.
+// ---------------------------------------------------------------------------
+
+describe('ActionExecutor — BUG-02 MOUSE gate', () => {
+  function makeDepsWithSource(source: 'HAND' | 'MOUSE') {
+    const base = makeDeps();
+    const controlState = {
+      getSource: vi.fn(() => source),
+    } as unknown as NonNullable<ActionExecutorDeps['controlState']>;
+    return {
+      ...base,
+      deps: { ...base.deps, controlState },
+      controlState,
+    };
+  }
+
+  const cases: Array<{ name: string; action: ActionDescriptor }> = [
+    { name: 'click', action: { kind: 'click', button: 'LEFT' } },
+    { name: 'shortcut', action: { kind: 'shortcut', keys: ['Ctrl', 'C'] } },
+    { name: 'launch_app', action: { kind: 'launch_app', path: 'C:/Windows/explorer.exe', args: [] } },
+    { name: 'open_url', action: { kind: 'open_url', url: 'https://example.com' } },
+    { name: 'type_text', action: { kind: 'type_text', text: 'hello' } },
+    {
+      name: 'macro',
+      action: {
+        kind: 'macro',
+        steps: [{ action: { kind: 'click', button: 'LEFT' } }],
+      },
+    },
+    { name: 'pause_toggle', action: { kind: 'pause_toggle' } },
+    { name: 'ptt', action: { kind: 'ptt' } },
+    { name: 'system', action: { kind: 'system', cmd: 'vol_up' } },
+  ];
+
+  for (const c of cases) {
+    it(`${c.name} → blocked with mouse_control_active when controlState=MOUSE`, async () => {
+      const { deps, spies } = makeDepsWithSource('MOUSE');
+      const ex = new ActionExecutor(deps);
+      const r = await ex.execute(c.action);
+      expect(r).toEqual({ ok: false, error: 'mouse_control_active' });
+      // No side effects for any action kind.
+      expect(spies.click).not.toHaveBeenCalled();
+      expect(spies.clickMiddle).not.toHaveBeenCalled();
+      expect(spies.typeArbitraryShortcut).not.toHaveBeenCalled();
+      expect(spies.typeText).not.toHaveBeenCalled();
+      expect(spies.sendSystemKey).not.toHaveBeenCalled();
+      expect(spies.spawn).not.toHaveBeenCalled();
+      expect(spies.openExternal).not.toHaveBeenCalled();
+      expect(spies.emitIntent).not.toHaveBeenCalled();
+    });
+  }
+
+  it('passes through normally when controlState=HAND', async () => {
+    const { deps, spies } = makeDepsWithSource('HAND');
+    const ex = new ActionExecutor(deps);
+    const r = await ex.execute({ kind: 'click', button: 'LEFT' });
+    expect(r).toEqual({ ok: true });
+    expect(spies.click).toHaveBeenCalledWith('LEFT');
+  });
+
+  it('falls back to no-gate behavior when controlState is omitted (test compat)', async () => {
+    const { deps, spies } = makeDeps(); // no controlState
+    const ex = new ActionExecutor(deps);
+    const r = await ex.execute({ kind: 'click', button: 'LEFT' });
+    expect(r).toEqual({ ok: true });
+    expect(spies.click).toHaveBeenCalledWith('LEFT');
+  });
+});

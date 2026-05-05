@@ -375,6 +375,11 @@ export async function bootstrap(): Promise<BootHandle> {
       if (source !== 'HAND' && source !== 'MOUSE') return;
       currentControlSource = source;
       refreshIndicator();
+      // BUG-02 / Policy A: keep BindingDispatcher in lockstep so it skips
+      // dispatch while in MOUSE mode (defense in depth — main also gates).
+      if (dispatcher) {
+        dispatcher.setControlSource(source);
+      }
     });
   }
 

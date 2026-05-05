@@ -47,7 +47,7 @@ afterEach(() => {
 
 describe('SystemCursorMonitor — start/stop', () => {
   it('isRunning() is false before start, true after, false after stop', () => {
-    const m = new SystemCursorMonitor({ pollIntervalMs: 100 });
+    const m = new SystemCursorMonitor({ pollIntervalMs: 100, bootSettleMs: 0 });
     expect(m.isRunning()).toBe(false);
     m.start();
     expect(m.isRunning()).toBe(true);
@@ -56,7 +56,7 @@ describe('SystemCursorMonitor — start/stop', () => {
   });
 
   it('start() is idempotent (second call does not double-arm)', () => {
-    const m = new SystemCursorMonitor({ pollIntervalMs: 100 });
+    const m = new SystemCursorMonitor({ pollIntervalMs: 100, bootSettleMs: 0 });
     m.start();
     m.start(); // no-op
     expect(m.isRunning()).toBe(true);
@@ -71,6 +71,8 @@ describe('SystemCursorMonitor — detection', () => {
       movementThresholdPx: 5,
       settleMs: 50,
       debounceMs: 200,
+      requiredStreak: 1, // BUG-01: legacy 1-tick detection for this test
+      bootSettleMs: 0,
     });
     // Step 3 / minimize-control-fix.md introduced an asymmetric threshold:
     // HAND mode uses a larger 30 px window. To exercise the legacy 5 px
@@ -95,8 +97,7 @@ describe('SystemCursorMonitor — detection', () => {
       pollIntervalMs: 100,
       movementThresholdPx: 5,
       settleMs: 50,
-      debounceMs: 200,
-    });
+      debounceMs: 200, bootSettleMs: 0 });
     const cb = vi.fn();
     m.on('mouse-detected', cb);
     cursorPoint = { x: 0, y: 0 };
@@ -115,8 +116,7 @@ describe('SystemCursorMonitor — detection', () => {
       pollIntervalMs: 100,
       movementThresholdPx: 5,
       settleMs: 200,
-      debounceMs: 50,
-    });
+      debounceMs: 50, bootSettleMs: 0 });
     const cb = vi.fn();
     m.on('mouse-detected', cb);
     cursorPoint = { x: 0, y: 0 };
@@ -138,6 +138,8 @@ describe('SystemCursorMonitor — detection', () => {
       movementThresholdPx: 5,
       settleMs: 50,
       debounceMs: 200,
+      requiredStreak: 1, // BUG-01: legacy 1-tick detection for this test
+      bootSettleMs: 0,
     });
     const cb = vi.fn();
     m.on('mouse-detected', cb);
@@ -160,6 +162,8 @@ describe('SystemCursorMonitor — detection', () => {
       movementThresholdPx: 5,
       settleMs: 0, // disable settle so we test debounce alone
       debounceMs: 200,
+      requiredStreak: 1, // BUG-01: 1-tick detection so debounce is the only cap
+      bootSettleMs: 0,
     });
     // Step 3 / minimize-control-fix.md — exercise the small (MOUSE) threshold
     // so a 30 px-per-tick sustained drift crosses the threshold.
@@ -186,7 +190,7 @@ describe('SystemCursorMonitor — detection', () => {
 
 describe('SystemCursorMonitor — dispose', () => {
   it('stops the timer and prevents further events', () => {
-    const m = new SystemCursorMonitor({ pollIntervalMs: 100 });
+    const m = new SystemCursorMonitor({ pollIntervalMs: 100, bootSettleMs: 0 });
     const cb = vi.fn();
     m.on('mouse-detected', cb);
     cursorPoint = { x: 0, y: 0 };
@@ -199,14 +203,14 @@ describe('SystemCursorMonitor — dispose', () => {
   });
 
   it('start() after dispose is a no-op', () => {
-    const m = new SystemCursorMonitor({ pollIntervalMs: 100 });
+    const m = new SystemCursorMonitor({ pollIntervalMs: 100, bootSettleMs: 0 });
     m.dispose();
     m.start();
     expect(m.isRunning()).toBe(false);
   });
 
   it('is idempotent', () => {
-    const m = new SystemCursorMonitor({ pollIntervalMs: 100 });
+    const m = new SystemCursorMonitor({ pollIntervalMs: 100, bootSettleMs: 0 });
     m.dispose();
     m.dispose(); // no throw
   });
@@ -220,8 +224,7 @@ describe('SystemCursorMonitor — extendSettleOnce (Bug A reclaim fix)', () => {
       pollIntervalMs: 100,
       movementThresholdPx: 5,
       settleMs: 50,
-      debounceMs: 50,
-    });
+      debounceMs: 50, bootSettleMs: 0 });
     const cb = vi.fn();
     m.on('mouse-detected', cb);
     cursorPoint = { x: 0, y: 0 };
@@ -242,6 +245,8 @@ describe('SystemCursorMonitor — extendSettleOnce (Bug A reclaim fix)', () => {
       movementThresholdPx: 5,
       settleMs: 50,
       debounceMs: 50,
+      requiredStreak: 1, // BUG-01: legacy 1-tick detection
+      bootSettleMs: 0,
     });
     const cb = vi.fn();
     m.on('mouse-detected', cb);
@@ -260,7 +265,7 @@ describe('SystemCursorMonitor — extendSettleOnce (Bug A reclaim fix)', () => {
   });
 
   it('is a no-op after dispose()', () => {
-    const m = new SystemCursorMonitor({ pollIntervalMs: 100 });
+    const m = new SystemCursorMonitor({ pollIntervalMs: 100, bootSettleMs: 0 });
     m.dispose();
     // Must not throw and must not arm anything.
     m.extendSettleOnce(1500);
@@ -275,8 +280,7 @@ describe('SystemCursorMonitor — asymmetric threshold (minimize-control-fix AC-
       movementThresholdPx: 5,
       handModeThresholdPx: 30,
       settleMs: 50,
-      debounceMs: 200,
-    });
+      debounceMs: 200, bootSettleMs: 0 });
     m.setActiveSource('HAND');
     const cb = vi.fn();
     m.on('mouse-detected', cb);
@@ -295,6 +299,8 @@ describe('SystemCursorMonitor — asymmetric threshold (minimize-control-fix AC-
       handModeThresholdPx: 30,
       settleMs: 50,
       debounceMs: 200,
+      requiredStreak: 1, // BUG-01: legacy 1-tick detection
+      bootSettleMs: 0,
     });
     m.setActiveSource('HAND');
     const cb = vi.fn();
@@ -314,6 +320,8 @@ describe('SystemCursorMonitor — asymmetric threshold (minimize-control-fix AC-
       handModeThresholdPx: 30,
       settleMs: 50,
       debounceMs: 200,
+      requiredStreak: 1, // BUG-01: legacy 1-tick detection
+      bootSettleMs: 0,
     });
     m.setActiveSource('MOUSE');
     const cb = vi.fn();
@@ -331,8 +339,7 @@ describe('SystemCursorMonitor — asymmetric threshold (minimize-control-fix AC-
       pollIntervalMs: 100,
       movementThresholdPx: 5,
       settleMs: 50,
-      debounceMs: 200,
-    });
+      debounceMs: 200, bootSettleMs: 0 });
     // Default currentSource is HAND → 25 px must NOT trigger.
     const cb = vi.fn();
     m.on('mouse-detected', cb);
@@ -351,8 +358,7 @@ describe('SystemCursorMonitor — noteHandControlMove resets baseline', () => {
       pollIntervalMs: 100,
       movementThresholdPx: 5,
       settleMs: 50,
-      debounceMs: 200,
-    });
+      debounceMs: 200, bootSettleMs: 0 });
     const cb = vi.fn();
     m.on('mouse-detected', cb);
     cursorPoint = { x: 0, y: 0 };
@@ -362,6 +368,188 @@ describe('SystemCursorMonitor — noteHandControlMove resets baseline', () => {
     // means the next-tick delta is computed from (500,500), not (0,0).
     m.noteHandControlMove(500, 500);
     cursorPoint = { x: 498, y: 500 };
+    vi.advanceTimersByTime(100);
+    expect(cb).not.toHaveBeenCalled();
+    m.stop();
+  });
+});
+
+describe('SystemCursorMonitor — BUG-01 streak detection', () => {
+  it('single-tick spike does NOT trigger detection (streak=3)', () => {
+    // Simulates a third-party app (FancyZones, OEM mouse driver, etc.)
+    // briefly snapping the cursor by 100 px in a single OS event. The
+    // very next tick the cursor is at rest. Pre-fix: this triggered a
+    // spurious flip to MOUSE. Post-fix: streak resets, no flip.
+    const m = new SystemCursorMonitor({
+      pollIntervalMs: 100,
+      movementThresholdPx: 5,
+      handModeThresholdPx: 30,
+      settleMs: 50,
+      debounceMs: 50,
+      requiredStreak: 3, bootSettleMs: 0 });
+    m.setActiveSource('HAND');
+    const cb = vi.fn();
+    m.on('mouse-detected', cb);
+    cursorPoint = { x: 0, y: 0 };
+    m.start();
+    // Tick 1: snap to (100, 0). delta=100 > 30. Streak: 0 → 1.
+    cursorPoint = { x: 100, y: 0 };
+    vi.advanceTimersByTime(100);
+    expect(cb).not.toHaveBeenCalled();
+    // Tick 2: cursor stays at (100, 0). delta=0 → streak resets to 0.
+    vi.advanceTimersByTime(100);
+    // Tick 3, 4, 5: all stationary. Streak stays at 0.
+    vi.advanceTimersByTime(300);
+    expect(cb).not.toHaveBeenCalled();
+    m.stop();
+  });
+
+  it('three consecutive ticks above threshold DO trigger detection (streak=3)', () => {
+    // Simulates a real physical-mouse user moving the mouse continuously.
+    // 3 consecutive ticks above threshold = sustained motion = legitimate.
+    const m = new SystemCursorMonitor({
+      pollIntervalMs: 100,
+      movementThresholdPx: 5,
+      handModeThresholdPx: 30,
+      settleMs: 50,
+      debounceMs: 50,
+      requiredStreak: 3, bootSettleMs: 0 });
+    m.setActiveSource('HAND');
+    const cb = vi.fn();
+    m.on('mouse-detected', cb);
+    cursorPoint = { x: 0, y: 0 };
+    m.start();
+    // Tick 1: 40 px. Streak 1.
+    cursorPoint = { x: 40, y: 0 };
+    vi.advanceTimersByTime(100);
+    expect(cb).not.toHaveBeenCalled();
+    // Tick 2: another 40 px. Streak 2.
+    cursorPoint = { x: 80, y: 0 };
+    vi.advanceTimersByTime(100);
+    expect(cb).not.toHaveBeenCalled();
+    // Tick 3: another 40 px. Streak reaches 3 → emit.
+    cursorPoint = { x: 120, y: 0 };
+    vi.advanceTimersByTime(100);
+    expect(cb).toHaveBeenCalledTimes(1);
+    m.stop();
+  });
+
+  it('noteHandControlMove during a streak resets it to zero', () => {
+    // Simulates HandControl correctly emitting a MOVE_CURSOR mid-streak:
+    // the prior 2 suspicious ticks should be discarded because we now
+    // KNOW the next observation will be ours.
+    const m = new SystemCursorMonitor({
+      pollIntervalMs: 100,
+      movementThresholdPx: 5,
+      handModeThresholdPx: 30,
+      settleMs: 50,
+      debounceMs: 50,
+      requiredStreak: 3, bootSettleMs: 0 });
+    m.setActiveSource('HAND');
+    const cb = vi.fn();
+    m.on('mouse-detected', cb);
+    cursorPoint = { x: 0, y: 0 };
+    m.start();
+    cursorPoint = { x: 40, y: 0 };
+    vi.advanceTimersByTime(100); // streak 1
+    cursorPoint = { x: 80, y: 0 };
+    vi.advanceTimersByTime(100); // streak 2
+    // HandControl claims the cursor at (80,0) — streak resets.
+    m.noteHandControlMove(80, 0);
+    // Tick 3: cursor moved by user-mediated suspicion again.
+    cursorPoint = { x: 200, y: 0 };
+    vi.advanceTimersByTime(100); // streak 1 (not 3)
+    expect(cb).not.toHaveBeenCalled();
+    m.stop();
+  });
+
+  it('non-streak tick (sub-threshold) breaks an in-progress streak', () => {
+    const m = new SystemCursorMonitor({
+      pollIntervalMs: 100,
+      movementThresholdPx: 5,
+      handModeThresholdPx: 30,
+      settleMs: 50,
+      debounceMs: 50,
+      requiredStreak: 3, bootSettleMs: 0 });
+    m.setActiveSource('HAND');
+    const cb = vi.fn();
+    m.on('mouse-detected', cb);
+    cursorPoint = { x: 0, y: 0 };
+    m.start();
+    cursorPoint = { x: 40, y: 0 };
+    vi.advanceTimersByTime(100); // streak 1
+    cursorPoint = { x: 80, y: 0 };
+    vi.advanceTimersByTime(100); // streak 2
+    // Tick 3: cursor barely moves (10 px, below 30 threshold) → streak 0.
+    cursorPoint = { x: 90, y: 0 };
+    vi.advanceTimersByTime(100);
+    // Tick 4-5: another 2 suspicious ticks but not yet 3 in a row.
+    cursorPoint = { x: 150, y: 0 };
+    vi.advanceTimersByTime(100);
+    cursorPoint = { x: 220, y: 0 };
+    vi.advanceTimersByTime(100);
+    expect(cb).not.toHaveBeenCalled();
+    m.stop();
+  });
+
+  it('hand-resume after a long gap arms extended settle (no spurious flip)', () => {
+    // Simulates the real-world failure mode observed in dogfood logs: the user
+    // briefly removes the hand (overlay mode, gesture switch, MediaPipe
+    // stutter) for ~600 ms. When tracking resumes, the next tick observes a
+    // huge delta because the cursor position has drifted in MediaPipe's eyes
+    // OR the renderer caught up with a backlog. Without the gap guard, the
+    // streak detector counts that resume burst as physical-mouse motion.
+    const m = new SystemCursorMonitor({
+      pollIntervalMs: 100,
+      movementThresholdPx: 5,
+      handModeThresholdPx: 50,
+      settleMs: 200,
+      debounceMs: 200,
+      requiredStreak: 3, bootSettleMs: 0 });
+    m.setActiveSource('HAND');
+    const cb = vi.fn();
+    m.on('mouse-detected', cb);
+    cursorPoint = { x: 100, y: 100 };
+    m.start();
+    // Initial hand activity at (100,100).
+    m.noteHandControlMove(100, 100);
+    vi.advanceTimersByTime(100);
+    // Long gap: 700 ms with no notes (hand off-camera, overlay throttle, etc.)
+    cursorPoint = { x: 100, y: 100 };
+    vi.advanceTimersByTime(700);
+    expect(cb).not.toHaveBeenCalled();
+    // Hand resumes — note arrives. Cursor position now far from last sample.
+    m.noteHandControlMove(800, 800);
+    cursorPoint = { x: 800, y: 800 };
+    // Three consecutive ticks with sustained delta — these would normally
+    // trigger flip after 300 ms. Extended settle absorbs them.
+    cursorPoint = { x: 850, y: 850 };
+    vi.advanceTimersByTime(100);
+    cursorPoint = { x: 900, y: 900 };
+    vi.advanceTimersByTime(100);
+    cursorPoint = { x: 950, y: 950 };
+    vi.advanceTimersByTime(100);
+    expect(cb).not.toHaveBeenCalled();
+    m.stop();
+  });
+
+  it('default requiredStreak is 5 when omitted', () => {
+    const m = new SystemCursorMonitor({
+      pollIntervalMs: 100,
+      movementThresholdPx: 5,
+      handModeThresholdPx: 30,
+      settleMs: 50,
+      debounceMs: 50,
+      // requiredStreak not set → must default
+      bootSettleMs: 0,
+    });
+    m.setActiveSource('HAND');
+    const cb = vi.fn();
+    m.on('mouse-detected', cb);
+    cursorPoint = { x: 0, y: 0 };
+    m.start();
+    // Single tick above threshold should NOT trigger with default streak=5.
+    cursorPoint = { x: 100, y: 0 };
     vi.advanceTimersByTime(100);
     expect(cb).not.toHaveBeenCalled();
     m.stop();

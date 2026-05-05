@@ -119,17 +119,40 @@ export const MouseDetectConfig = z.object({
   movementThresholdPx: z.number().int().min(1).max(50).default(5),
   /** Polling cadence in ms. 100 ms = 10 Hz, cheap on Windows. */
   pollIntervalMs: z.number().int().min(20).max(1000).default(100),
-  /** Post-MOVE_CURSOR ignore window — see header comment above. */
-  settleMs: z.number().int().min(0).max(500).default(50),
+  /**
+   * Post-MOVE_CURSOR ignore window — see header comment above.
+   * BUG-01: bumped 50 → 200 ms. The previous 50 ms was tighter than the
+   * 100 ms poll cadence, so a tick falling 51-99 ms after a hand move was
+   * already out of grace, causing spurious detections from any tiny
+   * coordinate disagreement (rounding, OS scheduling).
+   */
+  settleMs: z.number().int().min(0).max(2000).default(200),
   /**
    * Asymmetric threshold (Step 3 / minimize-control-fix.md). When ControlSource
    * is currently HAND, the monitor uses this larger threshold so that small
-   * stray OS-cursor jumps (notifications, hover effects, OS smoothing) do not
-   * spuriously flip control back to MOUSE. When MOUSE is already the active
-   * source, the smaller `movementThresholdPx` applies — the user expects
-   * fine-grained mouse responsiveness in MOUSE mode. Default 30 px.
+   * stray OS-cursor jumps (notifications, hover effects, OS smoothing,
+   * third-party software like FancyZones / OEM mouse drivers / hover-magnet
+   * utilities) do not spuriously flip control back to MOUSE. When MOUSE is
+   * already the active source, the smaller `movementThresholdPx` applies —
+   * the user expects fine-grained mouse responsiveness in MOUSE mode.
+   * BUG-01: bumped 30 → 50 px. 30 px was below typical snap distances
+   * produced by third-party software the user cannot disable.
    */
-  handModeThresholdPx: z.number().int().min(10).max(100).default(30),
+  handModeThresholdPx: z.number().int().min(10).max(200).default(50),
+  /**
+   * BUG-01 streak detection. How many CONSECUTIVE poll ticks must report
+   * "delta > effectiveThreshold AND outside settle/debounce" before we
+   * actually emit `'mouse-detected'` and flip ControlSource to MOUSE.
+   *
+   * - 1  = legacy behavior (single tick triggers, fragile to single-shot
+   *        third-party cursor jumps).
+   * - 3  = ~300 ms of sustained motion required.
+   * - 5  = current default. ~500 ms; 3 ticks proved insufficient against
+   *        hand-resume bursts that sustain for 300-450 ms (dogfood log
+   *        2026-05-05). 5 ticks adds 200 ms of latency to legitimate
+   *        physical-mouse hand-overs but eliminates the resume-burst flip.
+   */
+  requiredStreak: z.number().int().min(1).max(10).default(5),
 });
 export type MouseDetectConfig = z.infer<typeof MouseDetectConfig>;
 
@@ -265,6 +288,20 @@ export function migrateSettings(input: unknown): SettingsV2 {
   // Already v2: round-trip through the schema so any newly-added defaults
   // backfill (forward compat across patch releases of v0.2.x).
   if (obj['schemaVersion'] === 2) {
+    // BUG-01 patch migration: users running v0.2.0 had the OLD defaults
+    // for mouseDetect.settleMs (50) and mouseDetect.handModeThresholdPx (30)
+    // baked into their persisted JSON because zod parses defaults at write
+    // time. To get the fix without forcing a schemaVersion bump, we detect
+    // the legacy defaults and lift them to the new defaults. Any user who
+    // explicitly set a different value (e.g. 80, 25) is preserved — only
+    // the exact pair (50, 30) is treated as "unmigrated default". The new
+    // `requiredStreak` field is filled by the parse step below.
+    const md = obj['mouseDetect'];
+    if (md !== null && typeof md === 'object') {
+      const m = md as Record<string, unknown>;
+      if (m['settleMs'] === 50) m['settleMs'] = 200;
+      if (m['handModeThresholdPx'] === 30) m['handModeThresholdPx'] = 50;
+    }
     return SettingsV2.parse(obj);
   }
 

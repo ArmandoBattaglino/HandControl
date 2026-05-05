@@ -45,7 +45,10 @@ export type ActionErrorCode =
   | 'shortcut_failed'
   | 'system_failed'
   | 'type_text_failed'
-  | 'pause_toggle_failed';
+  | 'pause_toggle_failed'
+  // BUG-02 / Policy A: surfaced when the executor is gated because
+  // ControlSource === 'MOUSE'. The action did NOT run.
+  | 'mouse_control_active';
 
 /** Discriminator union of ActionDescriptor.kind. Kept loose — bindings.ts owns the canon. */
 type ActionKind =

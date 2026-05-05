@@ -54,16 +54,39 @@ export interface SystemCursorMonitorOpts {
   pollIntervalMs?: number;
   /** Pixel delta above which we consider the cursor to have actually moved. Default 5. */
   movementThresholdPx?: number;
-  /** Window after a HandControl-emitted move during which detections are suppressed. Default 50 ms. */
+  /** Window after a HandControl-emitted move during which detections are suppressed. Default 200 ms (BUG-01). */
   settleMs?: number;
   /** Minimum interval between consecutive `'mouse-detected'` emissions. Default 200 ms. */
   debounceMs?: number;
   /**
    * Asymmetric threshold used while ControlSource === 'HAND' (Step 3 of
    * minimize-control-fix.md). Larger than `movementThresholdPx` so small
-   * stray OS-cursor jumps do not spuriously flip back to MOUSE. Default 30.
+   * stray OS-cursor jumps do not spuriously flip back to MOUSE. Default 50 (BUG-01).
    */
   handModeThresholdPx?: number;
+  /**
+   * BUG-01 (streak detection): how many CONSECUTIVE ticks must report
+   * `delta > effectiveThreshold` (and outside settle/debounce) before we
+   * actually emit `'mouse-detected'`. Single-tick spikes — caused by
+   * third-party software (FancyZones, OEM mouse drivers, hover-magnet,
+   * snap-to-button) that nudge the cursor by 30–100 px in a single OS event
+   * — are filtered out because the next tick observes the cursor at rest
+   * and the streak resets to 0.
+   *
+   * Default 3 → at 100 ms poll, a real physical-mouse motion needs ~300 ms
+   * of sustained activity to flip to MOUSE. Trade-off: latency to enter
+   * MOUSE goes from ~100 ms to ~300 ms, deemed acceptable. The reverse
+   * direction (MOUSE→HAND via reclaim) is unaffected, it goes through the
+   * SET_CONTROL_SOURCE RPC, not through this monitor.
+   */
+  requiredStreak?: number;
+  /**
+   * BUG-01 round 4: extended settle window armed automatically on `start()`
+   * to give the user a few seconds to bring the hand into frame before
+   * the monitor starts judging. Default 3000 ms. Tests typically pass 0
+   * to disable it and assert detection on the very first tick.
+   */
+  bootSettleMs?: number;
 }
 
 /** Active control source — drives the asymmetric threshold selection in `tick`. */
@@ -106,11 +129,22 @@ export class SystemCursorMonitor extends EventEmitter {
    */
   private oneShotExtendedSettleUntil = 0;
 
+  /**
+   * BUG-01 streak detector. Counts CONSECUTIVE ticks observed above the
+   * effective threshold. Reset to 0 in every other tick branch (delta
+   * below threshold, in-settle, in-debounce, post-emit, on noteHandControlMove).
+   * Emits `'mouse-detected'` only once it reaches `requiredStreak`.
+   */
+  private suspicionStreak = 0;
+
   private readonly poll: number;
   private readonly thresh: number;
   private readonly settle: number;
   private readonly debounce: number;
   private readonly handThreshold: number;
+  private readonly requiredStreak: number;
+  private readonly bootSettleMs: number;
+  private readonly debug: boolean;
 
   /**
    * Active control source — when 'HAND' the asymmetric `handThreshold` applies
@@ -124,9 +158,20 @@ export class SystemCursorMonitor extends EventEmitter {
     super();
     this.poll = opts.pollIntervalMs ?? 100;
     this.thresh = opts.movementThresholdPx ?? 5;
-    this.settle = opts.settleMs ?? 50;
+    // BUG-01: defaults bumped 50→200 ms (settle) and 30→50 px (handThreshold)
+    // and added requiredStreak=3 to filter single-tick spikes.
+    this.settle = opts.settleMs ?? 200;
     this.debounce = opts.debounceMs ?? 200;
-    this.handThreshold = opts.handModeThresholdPx ?? 30;
+    this.handThreshold = opts.handModeThresholdPx ?? 50;
+    // BUG-01 round 4 (2026-05-05 dogfood): default streak bumped 3 → 5.
+    // 3 ticks (300ms) was still flipping spuriously when the user paused
+    // mid-gesture or the hand briefly went out of frame and came back —
+    // any 300ms catch-up burst would trip it. 5 ticks (500ms) needs sustained
+    // motion that a real physical-mouse user always produces but a tracking
+    // resume burst rarely sustains.
+    this.requiredStreak = Math.max(1, opts.requiredStreak ?? 5);
+    this.bootSettleMs = Math.max(0, opts.bootSettleMs ?? 3000);
+    this.debug = process.env['HANDCONTROL_LOG_LEVEL'] === 'debug';
   }
 
   /**
@@ -151,8 +196,41 @@ export class SystemCursorMonitor extends EventEmitter {
    */
   noteHandControlMove(xPx: number, yPx: number): void {
     if (this.disposed) return;
-    this.lastHandMoveAt = Date.now();
+    const now = Date.now();
+    const ageSinceLast = this.lastHandMoveAt ? now - this.lastHandMoveAt : -1;
+    // BUG-01 hand-resume guard: if more than `settle` ms have elapsed since the
+    // last note, the user just RESUMED hand tracking after a gap — typical
+    // causes: hand briefly off-camera, MediaPipe inference stutter, app
+    // minimized to overlay (renderer rAF throttled), brief gesture in a
+    // non-CURSOR mode (DICTATING / PAUSED). After such a gap the very next
+    // tick observes a HUGE delta between the stale `lastSampledPos` and the
+    // new cursor position. Without this guard the streak detector then
+    // counts that resume burst as physical-mouse motion and flips spuriously.
+    //
+    // Fix: after a gap, arm a one-shot extended settle window (max(settle*4, 1000)ms)
+    // so the next 1-2 ticks are absorbed regardless of delta. Subsequent
+    // notes within `settle` ms keep the regular path (no extension needed).
+    const isGap = ageSinceLast > this.settle;
+    if (isGap) {
+      // BUG-01 round 4: settle is now PROPORTIONAL to the gap. A 1 s gap
+      // gets 1 s of grace; a 30 s gap gets 5 s (cap). The previous fixed
+      // 1 s window was too tight for long gaps where the catch-up
+      // trajectory lasts multiple seconds (observed in dogfood: 27 s gap
+      // followed by sustained delta for ~2 s before stabilising → flip).
+      const extra = Math.min(Math.max(ageSinceLast, 1000), 5000);
+      this.oneShotExtendedSettleUntil = now + extra;
+      if (this.debug) {
+        // eslint-disable-next-line no-console
+        console.warn(
+          `[bug01-monitor] gap=${ageSinceLast}ms detected — arming extended settle ${extra}ms`,
+        );
+      }
+    }
+    this.lastHandMoveAt = now;
     this.lastSampledPos = { x: xPx, y: yPx };
+    // BUG-01: any HandControl-emitted move resets streak — we KNOW this
+    // observation is ours, no suspicion of physical mouse activity.
+    this.suspicionStreak = 0;
   }
 
   /**
@@ -188,6 +266,18 @@ export class SystemCursorMonitor extends EventEmitter {
       // app.whenReady) we leave lastSampledPos null and let the first tick
       // initialize it.
       this.lastSampledPos = null;
+    }
+    // BUG-01: seed lastHandMoveAt to "now" and arm an extended settle so
+    // the very first ticks after start() do not flip to MOUSE before the
+    // user has had a chance to bring the hand into frame. Without this, on
+    // some boots the monitor's first tick observes whatever cursor motion
+    // is happening (mouse near top-left from when the user clicked the app)
+    // and the streak detector accumulates instantly.
+    const now = Date.now();
+    this.lastHandMoveAt = now;
+    this.suspicionStreak = 0;
+    if (this.bootSettleMs > 0) {
+      this.oneShotExtendedSettleUntil = now + this.bootSettleMs;
     }
     this.timer = setInterval(() => this.tick(), this.poll);
     // Don't keep the event loop alive on this timer alone. The Electron main
@@ -263,19 +353,52 @@ export class SystemCursorMonitor extends EventEmitter {
     const effectiveThreshold = this.currentSource === 'HAND'
       ? this.handThreshold
       : this.thresh;
-    if (delta > effectiveThreshold) {
-      const now = Date.now();
-      const inRegularSettle = now - this.lastHandMoveAt < this.settle;
-      const inExtendedSettle = now < this.oneShotExtendedSettleUntil;
-      const inSettle = inRegularSettle || inExtendedSettle;
-      // Once the extended window has elapsed, clear it so future ticks fall
-      // back to the normal settle path with no extra cost.
-      if (!inExtendedSettle && this.oneShotExtendedSettleUntil !== 0) {
-        this.oneShotExtendedSettleUntil = 0;
-      }
-      const inDebounce = now - this.lastEmitAt < this.debounce;
-      if (!inSettle && !inDebounce) {
+    const now = Date.now();
+    const inRegularSettle = now - this.lastHandMoveAt < this.settle;
+    const inExtendedSettle = now < this.oneShotExtendedSettleUntil;
+    const inSettle = inRegularSettle || inExtendedSettle;
+    // Once the extended window has elapsed, clear it so future ticks fall
+    // back to the normal settle path with no extra cost.
+    if (!inExtendedSettle && this.oneShotExtendedSettleUntil !== 0) {
+      this.oneShotExtendedSettleUntil = 0;
+    }
+    const inDebounce = now - this.lastEmitAt < this.debounce;
+    const aboveThreshold = delta > effectiveThreshold;
+
+    // BUG-01 logging policy: log only ticks that are "interesting" — a tick
+    // that's both above threshold AND outside settle/debounce, OR a tick
+    // that holds an in-flight streak. We deliberately do NOT log every
+    // sub-threshold tick or every in-settle tick: at 10 Hz across a long
+    // session that's noise, and synchronous stdout writes under
+    // `concurrently` were observed to backpressure the renderer.
+    if (this.debug && ((aboveThreshold && !inSettle && !inDebounce) || this.suspicionStreak > 0)) {
+      // eslint-disable-next-line no-console
+      console.info(
+        `[bug01-monitor] delta=${delta.toFixed(1)} thr=${effectiveThreshold} ` +
+        `src=${this.currentSource} streak=${this.suspicionStreak} ` +
+        `inSettle=${inSettle} inDebounce=${inDebounce} ` +
+        `sinceMove=${Math.floor(now - this.lastHandMoveAt)}ms`,
+      );
+    }
+
+    // BUG-01 streak detection: only suspicious ticks (above threshold AND
+    // outside settle/debounce) count toward the streak. Everything else
+    // resets it. A real physical-mouse motion produces sustained ticks
+    // above threshold (≥ requiredStreak); a single stray OS-cursor jump
+    // (FancyZones, OEM, hover-magnet) produces ONE tick then the cursor
+    // is at rest → streak resets to 0.
+    if (aboveThreshold && !inSettle && !inDebounce) {
+      this.suspicionStreak++;
+      if (this.suspicionStreak >= this.requiredStreak) {
         this.lastEmitAt = now;
+        this.suspicionStreak = 0;
+        if (this.debug) {
+          // eslint-disable-next-line no-console
+          console.warn(
+            `[bug01-monitor] EMIT mouse-detected delta=${delta.toFixed(1)} ` +
+            `prev=(${prev.x},${prev.y}) cur=(${cur.x},${cur.y})`,
+          );
+        }
         const payload: MouseDetectedPayload = {
           xPx: cur.x,
           yPx: cur.y,
@@ -283,6 +406,12 @@ export class SystemCursorMonitor extends EventEmitter {
         };
         this.emit('mouse-detected', payload);
       }
+    } else {
+      // Any non-suspicious tick (sub-threshold delta, in-settle, in-debounce)
+      // breaks the streak. This is the load-bearing line for BUG-01: a single
+      // stray cursor jump from a third-party app produces ONE suspicious tick
+      // followed by sub-threshold ticks → streak collapses → no emit.
+      this.suspicionStreak = 0;
     }
     // Always update baseline — even when we suppressed (settle/debounce) so
     // the NEXT tick's delta is measured from where the cursor really is now.
