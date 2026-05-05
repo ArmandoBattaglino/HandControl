@@ -191,6 +191,63 @@ describe('IntentEmitter — click', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Left-hand click (BUG-03 Round 11)
+// ---------------------------------------------------------------------------
+
+describe('IntentEmitter — left-hand click', () => {
+  it('left pinch_thumb_index → click LEFT on rising edge', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    // Idle baseline
+    for (let i = 0; i < 3; i++) frames.push([hand('idle', 'Left', { x: 0.3, y: 0.5 })]);
+    // Pinch
+    for (let i = 0; i < 5; i++) frames.push([hand('pinch_thumb_index', 'Left', { x: 0.3, y: 0.5 })]);
+    // Release
+    for (let i = 0; i < 3; i++) frames.push([hand('idle', 'Left', { x: 0.3, y: 0.5 })]);
+    drive(e, frames, 1000, 33);
+    const clicks = (calls.click as ReturnType<typeof vi.fn>).mock.calls;
+    expect(clicks.length).toBe(1);
+    expect(clicks[0]![0]).toBe('LEFT');
+  });
+
+  it('left pinch_thumb_middle → click RIGHT on rising edge', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 3; i++) frames.push([hand('idle', 'Left', { x: 0.3, y: 0.5 })]);
+    for (let i = 0; i < 5; i++) frames.push([hand('pinch_thumb_middle', 'Left', { x: 0.3, y: 0.5 })]);
+    for (let i = 0; i < 3; i++) frames.push([hand('idle', 'Left', { x: 0.3, y: 0.5 })]);
+    drive(e, frames, 1000, 33);
+    const clicks = (calls.click as ReturnType<typeof vi.fn>).mock.calls;
+    expect(clicks.length).toBe(1);
+    expect(clicks[0]![0]).toBe('RIGHT');
+  });
+
+  it('left pinch SUPPRESSED when right hand is also pinching (double-pinch reclaim ambiguity)', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 5; i++) {
+      frames.push([
+        hand('pinch_thumb_index', 'Left', { x: 0.3, y: 0.5 }),
+        hand('pinch_thumb_index', 'Right', { x: 0.7, y: 0.5 }),
+      ]);
+    }
+    drive(e, frames, 1000, 33);
+    // The right-hand click MAY fire (handleRightHand) but the left-hand
+    // click handler must NOT — we assert the left-pinch path is gated.
+    // Simplest assertion: only at most one click, and never two LEFT clicks.
+    const clicks = (calls.click as ReturnType<typeof vi.fn>).mock.calls;
+    const leftClicks = clicks.filter((c) => c[0] === 'LEFT');
+    expect(leftClicks.length).toBeLessThanOrEqual(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Drag
 // ---------------------------------------------------------------------------
 

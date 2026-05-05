@@ -170,6 +170,18 @@ export class IntentEmitter {
   /** Click-pinch hold tracking — set on enter, cleared on release. */
   private pinchKindHeld: 'pinch_thumb_index' | 'pinch_thumb_middle' | null = null;
 
+  /**
+   * BUG-03 Round 11: rising-edge memory for the left-hand click. The
+   * left hand fires CLICK on the rising edge of pinch_thumb_index /
+   * pinch_thumb_middle; we don't apply the same hold-then-release logic
+   * as the right hand because:
+   *   - the user's right is busy, they want a quick click
+   *   - drag (held pinch) on the left would conflict with future left-hand
+   *     gestures and is not strictly required.
+   */
+  private leftPinchLastLabel: 'pinch_thumb_index' | 'pinch_thumb_middle' | null = null;
+  private leftClickLastFireMs = 0;
+
   /** Swipe sample ring for left-hand wrist (palm center) over SWIPE_WINDOW_MS. */
   private leftSwipeSamples: SwipeSample[] = [];
 
@@ -514,6 +526,32 @@ export class IntentEmitter {
       this.handleLeftSwipe(tMs);
     } else {
       this.leftSwipeSamples = [];
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Left-hand pinch CLICK (BUG-03 Round 11). Mirror the right-hand
+    //    click ergonomics on the left so a user with the right hand busy
+    //    can still click. Suppressed when:
+    //    - the right hand is ALSO pinching (ambiguity with double-pinch
+    //      reclaim, which already has its own dedicated detector at the
+    //      top of process()),
+    //    - in DICTATING/PAUSED (mode invariants — handled by the FSM main),
+    //    - cooldown active (shared CLICK cooldown).
+    // -----------------------------------------------------------------------
+    // At this point this.mode is one of IDLE/CURSOR/CLICKING/DRAGGING —
+    // the DICTATING + PAUSED branches earlier in process() already
+    // returned. Ergo no extra `mode !== 'DICTATING'` guard is needed.
+    if (left) {
+      const rightAlsoPinching = !!(right
+        && (right.label === 'pinch_thumb_index' || right.label === 'pinch_thumb_middle'));
+      if (!rightAlsoPinching) {
+        this.handleLeftClick(left, tMs);
+      } else {
+        // Reset edge memory so a held pinch doesn't fire on release.
+        this.leftPinchLastLabel = null;
+      }
+    } else {
+      this.leftPinchLastLabel = null;
     }
   }
 
@@ -890,6 +928,47 @@ export class IntentEmitter {
       this.fireShortcut('ctrl+v', tMs);
     }
     this.flickLast = right.label;
+  }
+
+  // -------------------------------------------------------------------------
+  // Left-hand pinch CLICK (BUG-03 Round 11)
+  // -------------------------------------------------------------------------
+  //
+  // Mirror of the right-hand click for users that prefer (or need) to click
+  // with the left hand. Fires on the RISING edge of pinch_thumb_index /
+  // pinch_thumb_middle, debounced by COOLDOWNS_MS.CLICK. Drag/cursor are
+  // intentionally NOT supported on the left — that would conflict with
+  // existing left-hand gestures (PTT fist, swipes).
+  //
+  // The caller already gates this method on:
+  //   - right hand NOT pinching (avoids double-pinch reclaim collision)
+  //   - mode != DICTATING/PAUSED
+  // We only need to handle the rising-edge + cooldown locally.
+  private handleLeftClick(left: ClassifiedHand, tMs: number): void {
+    const cur: 'pinch_thumb_index' | 'pinch_thumb_middle' | null =
+      left.label === 'pinch_thumb_index'
+        ? 'pinch_thumb_index'
+        : left.label === 'pinch_thumb_middle'
+        ? 'pinch_thumb_middle'
+        : null;
+    if (cur === null) {
+      this.leftPinchLastLabel = null;
+      return;
+    }
+    // Rising edge only — held pinch does NOT fire repeatedly.
+    if (cur === this.leftPinchLastLabel) return;
+    this.leftPinchLastLabel = cur;
+    // Cooldown shared with right-hand CLICK to avoid double-fires when the
+    // user transitions between hands.
+    if (tMs - this.leftClickLastFireMs < COOLDOWNS_MS.CLICK) return;
+    this.leftClickLastFireMs = tMs;
+    const button = cur === 'pinch_thumb_index' ? 'LEFT' : 'RIGHT';
+    if (typeof window !== 'undefined'
+        && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
+      // eslint-disable-next-line no-console
+      console.warn(`[bug03-left-click] ${cur} → click ${button}`);
+    }
+    this.api.click(button).catch(noop);
   }
 
   // -------------------------------------------------------------------------
