@@ -213,7 +213,7 @@ function makePcmChunk(samples: number, value = 4096): ArrayBuffer {
   return ab;
 }
 
-function modelPathInUserData(model: 'base' | 'small'): string {
+function modelPathInUserData(model: 'tiny' | 'base' | 'small'): string {
   return path.join('/tmp/handcontrol-userdata-test', 'whisper-models', `ggml-${model}.bin`);
 }
 

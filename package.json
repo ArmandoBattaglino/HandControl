@@ -14,6 +14,8 @@
     "start": "electron dist/main/index.js",
     "fetch-mediapipe": "node scripts/fetch-mediapipe.mjs",
     "fetch-whisper": "node scripts/fetch-whisper.mjs",
+    "fetch-whisper-tiny": "node scripts/fetch-whisper.mjs tiny",
+    "fetch-whisper-small": "node scripts/fetch-whisper.mjs small",
     "rebuild-native": "electron-rebuild -f -w smart-whisper",
     "postinstall": "node scripts/fetch-mediapipe.mjs",
     "prepackage": "npm audit --omit=dev --audit-level=high",

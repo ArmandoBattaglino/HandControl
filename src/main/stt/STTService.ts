@@ -55,6 +55,10 @@ import * as crypto from 'node:crypto';
  * bootstrap).
  */
 export const WHISPER_MODEL_HASHES = {
+  // BUG-03 Round 8i: tiny added as fallback for users hitting the
+  // STATUS_STACK_BUFFER_OVERRUN crash on the base model. Tiny has smaller
+  // internal buffers and rarely triggers the stack overrun.
+  tiny: 'be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21',
   base: '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe',
   small: '__PENDING__',
 } as const;
@@ -68,7 +72,7 @@ export interface STTServiceOpts {
    *   3. `<process.cwd()>/whisper-models/` (dev / repo root)
    */
   modelDir?: string;
-  model: 'base' | 'small';
+  model: 'tiny' | 'base' | 'small';
   /** 'auto' maps to whisper auto-detect (best for Italian + English mix). */
   language: 'auto' | 'it' | 'en';
 }

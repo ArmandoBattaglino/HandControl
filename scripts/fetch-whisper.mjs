@@ -26,10 +26,15 @@ import { fileURLToPath } from 'node:url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '..');
 
-// Default to base; override with `node scripts/fetch-whisper.mjs small`.
-const MODEL_NAME = process.argv[2] === 'small' ? 'small' : 'base';
+// Default to base; override with `node scripts/fetch-whisper.mjs <name>`.
+const arg = process.argv[2];
+const MODEL_NAME = arg === 'tiny' || arg === 'small' || arg === 'base' ? arg : 'base';
 
 const MODEL_URLS = {
+  // BUG-03 Round 8i: tiny added — smaller model has lower stack pressure
+  // inside whisper_init_state and is the recommended fallback when base
+  // crashes the UtilityProcess on transcribe.
+  tiny:  'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin',
   base:  'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin',
   small: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin',
 };
@@ -39,11 +44,13 @@ const MODEL_URLS = {
 // together. Until the dev runs this script once and bakes in the actual
 // observed hash, both stay as `__PENDING__`.
 const EXPECTED_SHA256 = {
+  tiny:  'be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21',
   base:  '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe',
   small: '__PENDING__',
 };
 
 const MIN_BYTES = {
+  tiny:  50 * 1024 * 1024,    // ~75 MB; fail-safe lower bound 50 MB.
   base:  100 * 1024 * 1024,   // ~140 MB; fail-safe lower bound 100 MB.
   small: 350 * 1024 * 1024,   // ~466 MB; lower bound 350 MB.
 };

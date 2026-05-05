@@ -71,7 +71,7 @@ export interface RendererCursorFeedback {
 }
 
 export interface RendererSettings {
-  model: 'base' | 'small';
+  model: 'tiny' | 'base' | 'small';
   modelDownloadedSmall: boolean;
   backgroundMode: boolean;
   pausedByDefault: boolean;
@@ -432,11 +432,12 @@ function makeModelSection(draft: RendererSettings, deps: PanelDeps): HTMLElement
 
   const select = document.createElement('select');
   select.id = 'hc-set-model';
-  const opts: Array<{ value: 'base' | 'small'; text: string; disabled: boolean }> = [
-    { value: 'base', text: 'base (ships built-in)', disabled: false },
+  const opts: Array<{ value: 'tiny' | 'base' | 'small'; text: string; disabled: boolean }> = [
+    { value: 'tiny', text: 'tiny (più veloce, fallback se base crasha)', disabled: false },
+    { value: 'base', text: 'base (qualità media, ships built-in)', disabled: false },
     {
       value: 'small',
-      text: draft.modelDownloadedSmall ? 'small (downloaded)' : 'small (download required)',
+      text: draft.modelDownloadedSmall ? 'small (qualità migliore, scaricato)' : 'small (qualità migliore, da scaricare)',
       disabled: !draft.modelDownloadedSmall,
     },
   ];
@@ -449,7 +450,7 @@ function makeModelSection(draft: RendererSettings, deps: PanelDeps): HTMLElement
     select.appendChild(el);
   }
   select.addEventListener('change', () => {
-    draft.model = select.value as 'base' | 'small';
+    draft.model = select.value as 'tiny' | 'base' | 'small';
   });
   row.appendChild(select);
   sec.appendChild(row);
