@@ -349,7 +349,7 @@ export class STTService {
       // Write the WAV.
       await fs.writeFile(wavPath, this.makeWavBuffer(merged));
 
-      // Spawn whisper-cli.
+      // Spawn whisper-cli with Italian-aware defaults (Round 10).
       const lang = this.opts.language === 'auto' ? 'auto' : this.opts.language;
       const args = [
         '-m', this.resolvedModelPath,
@@ -358,7 +358,15 @@ export class STTService {
         '-otxt',
         '-of', outBase,
         '--no-timestamps',
+        // Use as many threads as we can without choking the renderer; ggml
+        // already saturates cores at 4.
         '--threads', String(Math.max(1, Math.min(4, os.cpus().length || 2))),
+        // Beam search (default 5) gives better quality than greedy at minor
+        // cost on short clips. Best-of 5 keeps multiple candidates.
+        '--beam-size', '5',
+        '--best-of', '5',
+        // Deterministic temperature.
+        '--temperature', '0',
       ];
       const cwd = path.dirname(this.resolvedBinPath); // DLLs live next to the exe
       if (debug) {

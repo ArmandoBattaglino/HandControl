@@ -218,13 +218,12 @@ export const SettingsV2 = z.object({
   schemaVersion: z.literal(2),
 
   // --- v1 fields preserved (same defaults as v0.1.0) ---
-  // BUG-03 Round 8i: default flipped to 'tiny' because dogfood showed
-  // 'base' triggers STATUS_STACK_BUFFER_OVERRUN inside whisper.cpp on
-  // every transcribe — even isolated in a UtilityProcess. Tiny has
-  // smaller internal buffers and the crash is virtually eliminated.
-  // Users who want better quality can upgrade to 'base' or 'small' from
-  // Settings (F2 → Vocale) or by editing the settings JSON.
-  model: z.enum(['tiny', 'base', 'small']).default('tiny'),
+  // BUG-03 Round 10: default back to 'base'. The crash that forced 'tiny'
+  // (Round 8i) was specific to smart-whisper's native binding; the new
+  // engine (whisper-cli.exe spawned as subprocess, Round 9) doesn't have
+  // that crash, and 'base' gives noticeably better italian accuracy than
+  // 'tiny' (the user's main complaint after dogfooding tiny).
+  model: z.enum(['tiny', 'base', 'small']).default('base'),
   modelDownloadedSmall: z.boolean().default(false),
   pausedByDefault: z.boolean().default(false),
   /**
@@ -328,9 +327,9 @@ export function migrateSettings(input: unknown): SettingsV2 {
   const v1Filter = obj['filter'];
   const merged: Record<string, unknown> = {
     schemaVersion: 2,
-    // BUG-03 Round 8i: default model flipped 'base' → 'tiny' to avoid
-    // the STATUS_STACK_BUFFER_OVERRUN crash on transcribe.
-    model: obj['model'] ?? 'tiny',
+    // BUG-03 Round 10: default model back to 'base' (Round 9's spawn-based
+    // engine doesn't have the crash that motivated 'tiny' as default).
+    model: obj['model'] ?? 'base',
     modelDownloadedSmall: obj['modelDownloadedSmall'] ?? false,
     pausedByDefault: obj['pausedByDefault'] ?? false,
     clickSoundVolume: obj['clickSoundVolume'] ?? 0.3,

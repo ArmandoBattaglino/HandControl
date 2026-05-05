@@ -115,24 +115,24 @@ const CURSOR_THROTTLE_MS = 33; // ~30 Hz
 const SWIPE_WINDOW_MS = 300;
 const SWIPE_VELOCITY = 0.6; // normalized units / sec, dominant axis
 
-// BUG-03 Round 8d/8e/8f: PTT toggle config.
+// BUG-03 Round 10 (2026-05-06): simplified PTT model per user request.
 //
-// ENTER DICTATING: double-fist (left hand chiude, apre, chiude, apre).
-// EXIT DICTATING: long-hold left fist (≥ EXIT_HOLD_MS continuativi). Più
-// affidabile del double-fist asimmetrico osservato in dogfood. Le altre
-// uscite restano: double-pinch entrambe le mani, tasto Esc fisico.
+// ENTER DICTATING: doppio-fist sinistro (chiude-apre-chiude-apre).
+// EXIT DICTATING: SOLO doppio-pinch entrambe le mani.
+//   (rimossi fist-hold e open-palm-hold come exit gestures perché in
+//    dogfood scattavano accidentalmente — false-positive frequenti.)
+//
+// Soglie più generose per il double-fist d'entrata, perché in dogfood
+// l'utente teneva ogni fist 500-900ms e il vecchio window di 1000ms
+// scadeva troppo presto.
 /** Total wall-clock window from first fist rising-edge to second fist falling-edge. */
-const DOUBLE_FIST_WINDOW_MS = 1000;
+const DOUBLE_FIST_WINDOW_MS = 2000;
 /** Minimum fist hold (ms) for each fist to count — filters MediaPipe flicker. */
-const DOUBLE_FIST_MIN_HOLD_MS = 100;
+const DOUBLE_FIST_MIN_HOLD_MS = 60;
 /** Minimum gap (ms) between fist1 release and fist2 rising — too short = MediaPipe flicker. */
-const DOUBLE_FIST_MIN_GAP_MS = 50;
+const DOUBLE_FIST_MIN_GAP_MS = 30;
 /** After a successful toggle, ignore further fist edges for this long. */
 const DOUBLE_FIST_TOGGLE_COOLDOWN_MS = 1500;
-/** While DICTATING, holding the left fist for ≥ this many ms exits DICTATING. */
-const DICTATING_EXIT_HOLD_MS = 600;
-/** While DICTATING, holding the left open_palm for ≥ this many ms also exits. Alt gesture. */
-const DICTATING_OPENPALM_EXIT_MS = 800;
 
 type HoldKey = GestureLabel | 'both_open' | 'left_fist';
 
@@ -231,17 +231,6 @@ export class IntentEmitter {
   private leftFistLastFrame = false;
   /** Cooldown after a successful toggle so a still-held continuation doesn't re-toggle. */
   private dictateToggleCooldownUntil = 0;
-  /**
-   * BUG-03 Round 8f: continuous left-fist start time WHILE DICTATING. When
-   * `tMs - dictatingFistHoldStart >= DICTATING_EXIT_HOLD_MS`, exit. Reset to
-   * null on any frame where the left hand is NOT at `fist`. The hold
-   * timer is INDEPENDENT of the entry toggle's cooldown, so the user can
-   * exit immediately after entering by simply holding the fist for 1 s.
-   */
-  private dictatingFistHoldStart: number | null = null;
-  /** Same idea for left open_palm. Independent so the two timers don't confuse each other. */
-  private dictatingOpenPalmHoldStart: number | null = null;
-
   /** Wall time at which the current DICTATING session started; null when idle.
    *  Reset on every fist-release transition AND on any safety-net STOP. */
   private pttStartedAt: number | null = null;
@@ -384,8 +373,7 @@ export class IntentEmitter {
         `[bug03-classifier] mode=${this.mode} ` +
         `right=${right ? right.label : 'absent'} ` +
         `left=${left ? left.label : 'absent'} ` +
-        `fistHold=${this.dictatingFistHoldStart ? Math.floor(tMs - this.dictatingFistHoldStart) : 0}ms ` +
-        `palmHold=${this.dictatingOpenPalmHoldStart ? Math.floor(tMs - this.dictatingOpenPalmHoldStart) : 0}ms`,
+        `fistPhase=${this.fistPhase}`,
       );
     }
 
@@ -455,60 +443,15 @@ export class IntentEmitter {
       delete this.holdStart.left_fist;
     }
 
-    // BUG-03 Round 8f/8g — long-hold EXIT from DICTATING via two
-    // independent gestures (whichever fires first wins):
-    //   (a) left fist held continuously for ≥ DICTATING_EXIT_HOLD_MS (600 ms).
-    //   (b) left open_palm held continuously for ≥ DICTATING_OPENPALM_EXIT_MS (800 ms).
-    // Both timers reset on any frame where the gesture is NOT held. This
-    // gives the user TWO escapes from a stuck DICTATING state in addition
-    // to the double-pinch reclaim and Esc.
-    if (this.mode === 'DICTATING') {
-      // (a) fist hold
-      if (leftFist) {
-        if (this.dictatingFistHoldStart === null) {
-          this.dictatingFistHoldStart = tMs;
-        } else if (tMs - this.dictatingFistHoldStart >= DICTATING_EXIT_HOLD_MS) {
-          if (typeof window !== 'undefined'
-              && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
-            // eslint-disable-next-line no-console
-            console.warn(
-              `[bug03-ptt] fist-hold exit fired after ${tMs - this.dictatingFistHoldStart | 0}ms`,
-            );
-          }
-          this.dictatingFistHoldStart = null;
-          this.dictatingOpenPalmHoldStart = null;
-          this.forceDictateStop('Dettatura disattivata');
-          // After exit, skip the rest of this branch.
-          return;
-        }
-      } else {
-        this.dictatingFistHoldStart = null;
-      }
-      // (b) open_palm hold
-      const leftOpenPalm = !!(left && left.label === 'open_palm');
-      if (leftOpenPalm) {
-        if (this.dictatingOpenPalmHoldStart === null) {
-          this.dictatingOpenPalmHoldStart = tMs;
-        } else if (tMs - this.dictatingOpenPalmHoldStart >= DICTATING_OPENPALM_EXIT_MS) {
-          if (typeof window !== 'undefined'
-              && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
-            // eslint-disable-next-line no-console
-            console.warn(
-              `[bug03-ptt] open-palm exit fired after ${tMs - this.dictatingOpenPalmHoldStart | 0}ms`,
-            );
-          }
-          this.dictatingOpenPalmHoldStart = null;
-          this.dictatingFistHoldStart = null;
-          this.forceDictateStop('Dettatura disattivata');
-          return;
-        }
-      } else {
-        this.dictatingOpenPalmHoldStart = null;
-      }
-    } else {
-      this.dictatingFistHoldStart = null;
-      this.dictatingOpenPalmHoldStart = null;
-    }
+    // BUG-03 Round 10: long-hold exits REMOVED per user request.
+    // Dogfood: fist-hold + open-palm-hold gestures fired accidentally
+    // far too often during normal hand movement (especially in minimize
+    // mode where the classifier is more flickery). Now the ONLY exits
+    // from DICTATING are:
+    //   - double-pinch (both hands) — see reclaimDetector at top of process()
+    //   - F8 (global shortcut) — main-side
+    //   - Esc (global panic) — main-side
+    //   - hard timeout (pttSafety.maxHoldMs = 10s)
 
     // Just transitioned INTO DICTATING this frame? Snapshot the right
     // fingertip for the cursor-escape guard. If no right hand is visible at

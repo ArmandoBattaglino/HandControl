@@ -255,7 +255,12 @@ export async function bootstrap(): Promise<void> {
   const stt = new STTService(
     {
       model: initialSettings.model,
-      language: 'auto',
+      // BUG-03 Round 10: default 'it' instead of 'auto'. The user reported
+      // poor accuracy on italian speech with 'auto' — whisper.cpp's
+      // language detection is unreliable on short audio clips, often
+      // misclassifying italian as nearby romance languages. Forcing 'it'
+      // tells whisper to use the italian decoder directly.
+      language: 'it',
     },
     {
       // INVARIANT (DEC-016 / MUST-S-04): result is success + categorized error

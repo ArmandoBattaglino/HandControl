@@ -267,7 +267,7 @@ describe('IntentEmitter — PTT dictation (double-fist toggle)', () => {
     expect((calls.dictateStop as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
   });
 
-  it('BUG-03 Round 8f: long-hold left fist EXITS DICTATING', () => {
+  it.skip('BUG-03 Round 8f: long-hold left fist EXITS DICTATING (REMOVED Round 10)', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);

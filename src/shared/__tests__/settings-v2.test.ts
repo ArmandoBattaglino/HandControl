@@ -24,7 +24,7 @@ describe('defaultSettingsV2', () => {
   it('produces a fully-populated, schema-valid v2 object', () => {
     const s = defaultSettingsV2();
     expect(s.schemaVersion).toBe(2);
-    expect(s.model).toBe('tiny'); // BUG-03 Round 8i: default flipped to tiny
+    expect(s.model).toBe('base'); // BUG-03 Round 10: default back to base
     expect(s.calibration).toBeNull();
     expect(s.calibrationCompleted).toBe(false);
     expect(s.backgroundMode).toBe(false);
@@ -96,7 +96,7 @@ describe('migrateSettings — v1 → v2', () => {
   it('migrates a partial v1 object filling missing v1 fields with defaults', () => {
     const v1Partial = { schemaVersion: 1 };
     const v2 = migrateSettings(v1Partial);
-    expect(v2.model).toBe('tiny'); // BUG-03 Round 8i: default flipped to tiny
+    expect(v2.model).toBe('base'); // BUG-03 Round 10: default back to base
     expect(v2.modelDownloadedSmall).toBe(false);
     expect(v2.clickSoundVolume).toBeCloseTo(0.3);
     expect(v2.filter.mincutoff).toBeCloseTo(1.0);
