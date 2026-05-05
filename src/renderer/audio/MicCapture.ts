@@ -76,11 +76,27 @@ export class MicCapture {
   private startedAt = 0;
   private recording = false;
   private onErrorCb: ((err: MicError) => void) | null = null;
+  /**
+   * BUG-03 Round 8c: optional audio level callback. Receives a normalized
+   * RMS amplitude in [0, 1] every chunk (~100 ms cadence). Used by the
+   * HUD waveform/meter so the user gets visual feedback that the mic is
+   * actually picking up their voice. NEVER fires raw samples — only the
+   * single computed scalar (privacy MUST-S-04).
+   */
+  private onLevelCb: ((rms: number) => void) | null = null;
 
   constructor(private readonly api: MicCaptureApi) {}
 
   setOnError(cb: (err: MicError) => void): void {
     this.onErrorCb = cb;
+  }
+
+  /**
+   * Subscribe to per-chunk audio level (RMS in [0,1]). Pass `null` to
+   * detach. Fires every ~100 ms while recording.
+   */
+  setOnLevel(cb: ((rms: number) => void) | null): void {
+    this.onLevelCb = cb;
   }
 
   isRecording(): boolean {
@@ -253,6 +269,31 @@ export class MicCapture {
   /** Forward a PCM chunk to the IPC bridge. Errors are swallowed (and surfaced
    *  via onErrorCb) — we don't want one missed chunk to tear down dictation. */
   private dispatch(buf: ArrayBuffer): void {
+    // BUG-03 Round 8c: compute RMS amplitude BEFORE the buffer is detached
+    // by the IPC postMessage. We sample at most 256 evenly-spaced points to
+    // keep cost negligible (a 1600-sample 100 ms chunk gives a 6:1 ratio).
+    // Output is normalised to [0, 1]: Int16 magnitude / 32767.
+    if (this.onLevelCb && buf.byteLength >= 2) {
+      try {
+        const view = new Int16Array(buf);
+        const stride = Math.max(1, Math.floor(view.length / 256));
+        let sumSq = 0;
+        let count = 0;
+        for (let i = 0; i < view.length; i += stride) {
+          const v = view[i];
+          if (v !== undefined) {
+            sumSq += v * v;
+            count++;
+          }
+        }
+        if (count > 0) {
+          const rms = Math.sqrt(sumSq / count) / 32767;
+          this.onLevelCb(Math.min(1, rms));
+        }
+      } catch {
+        // Defensive: never let the level callback break audio dispatch.
+      }
+    }
     // Privacy invariant: never log buf or anything derived from it.
     void this.api.dictateAudioChunk(buf).catch((err) => {
       const mapped: MicError = {

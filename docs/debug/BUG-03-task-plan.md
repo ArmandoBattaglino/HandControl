@@ -211,4 +211,7 @@ Aggiorna questa tabella man mano che eseguiamo gli step.
 | 5 — rimozione worker | ✅ done | (pending commit) | `whisper-worker.ts` cancellato. |
 | 6 — dictationEnabled = true | ✅ done | (pending commit) | Default flippato. |
 | 7 — doc update | ✅ done | (pending commit) | Questo file + BUG-03 doc + README. |
-| 8 — verifica e2e | ⏳ in attesa di dogfood | — | **Task per l'utente**: 5-10 dettature consecutive. |
+| 8 — verifica e2e | 🟡 dogfood parziale | — | App sopravvive al crash whisper.cpp ✅. Recovery dopo crash ⏳. |
+| 9 — recovery dopo crash | ✅ done | (pending) | `ensureSttReady` consulta `stt.isReady()`; cache invalidata se utility morta. |
+| 10 — mic level meter | ✅ done | (pending) | Barra sotto il banner Dictating, RMS log-mappato. Privacy preservata. |
+| 11 — toggle double-fist | ✅ done | (pending) | DICTATE_START via doppio-fist (entrambe le mani sx). Stop via doppio-fist O doppio-pinch. Cursore frozen by mode_invariant (FSMReducer rifiuta MOVE_CURSOR/CLICK in DICTATING, e in MOUSE rifiuta tutto). |

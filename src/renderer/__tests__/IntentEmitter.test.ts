@@ -223,23 +223,57 @@ describe('IntentEmitter — drag', () => {
 // PTT dictation
 // ---------------------------------------------------------------------------
 
-describe('IntentEmitter — PTT dictation', () => {
-  it('starts dictation when left fist held >250ms; stops on release', () => {
+// BUG-03 Round 8d: PTT model changed from "hold left fist" to
+// "double-fist toggle". Tests rewritten accordingly. The double-fist
+// sequence is: fist (≥40 ms) → release → fist again, all within 700 ms.
+describe('IntentEmitter — PTT dictation (double-fist toggle)', () => {
+  function pushDoubleFist(frames: ClassifiedHand[][], dt: number): void {
+    // First fist hold ~100 ms (3 frames at 33 ms).
+    for (let i = 0; i < 3; i++) {
+      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
+    }
+    // Brief release (~66 ms = 2 frames).
+    for (let i = 0; i < 2; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.2, y: 0.5 })]);
+    }
+    // Second fist hold (~100 ms).
+    for (let i = 0; i < 3; i++) {
+      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
+    }
+    void dt;
+  }
+
+  it('double-fist enters DICTATING; second double-fist exits', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    // 12 frames of left fist @ 33ms = ~400ms (>= PTT_GESTURE 250ms)
-    for (let i = 0; i < 22; i++) {
-      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
+    pushDoubleFist(frames, 33);
+    // Hold mid-dictation (left hand absent — must NOT exit).
+    for (let i = 0; i < 30; i++) {
+      frames.push([]);
     }
-    // Release
-    for (let i = 0; i < 2; i++) {
+    // Cooldown buffer between toggles (DOUBLE_FIST_TOGGLE_COOLDOWN_MS).
+    for (let i = 0; i < 25; i++) {
       frames.push([hand('idle', 'Left', { x: 0.2, y: 0.5 })]);
     }
+    pushDoubleFist(frames, 33);
     drive(e, frames, 1000, 33);
     expect((calls.dictateStart as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
     expect((calls.dictateStop as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+  });
+
+  it('a single fist hold (no release-and-refist) does NOT enter DICTATING', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    // 30 frames (~1 s) of continuous fist — no double tap, no toggle.
+    for (let i = 0; i < 30; i++) {
+      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.dictateStart as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
   });
 
   it('suppresses cursor + click while DICTATING', () => {
@@ -247,22 +281,16 @@ describe('IntentEmitter — PTT dictation', () => {
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    // BUG-03 round 6: PTT_GESTURE bumped to 600 ms, so we need ≥19 frames
-    // (at 33 ms each) of left fist alone before DICTATING is entered.
-    for (let i = 0; i < 22; i++) {
-      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
-    }
-    // Now both: left fist + right pinch — should NOT click
-    for (let i = 0; i < 8; i++) {
+    pushDoubleFist(frames, 33);
+    // Now in DICTATING: right pinch should NOT trigger click; right idle
+    // should NOT trigger moveCursor.
+    for (let i = 0; i < 10; i++) {
       frames.push([
-        hand('fist', 'Left', { x: 0.2, y: 0.5 }),
         hand('pinch_thumb_index', 'Right', { x: 0.7, y: 0.5 }),
       ]);
     }
-    // Release pinch but keep fist
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 10; i++) {
       frames.push([
-        hand('fist', 'Left', { x: 0.2, y: 0.5 }),
         hand('idle', 'Right', { x: 0.7, y: 0.5 }),
       ]);
     }

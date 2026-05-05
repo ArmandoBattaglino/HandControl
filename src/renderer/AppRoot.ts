@@ -126,6 +126,17 @@ export async function bootstrap(): Promise<BootHandle> {
   const camera = new CameraCapture();
   const tracker = new HandTracker();
   const mic = new MicCapture({ dictateAudioChunk: api.dictateAudioChunk });
+  // BUG-03 Round 8c: feed the mic RMS into the overlay's level meter so
+  // the user can see the microphone is picking up their voice during PTT.
+  // The callback fires every ~100 ms (per audio chunk). When the FSM
+  // exits DICTATING, AppRoot resets the meter to 0 below.
+  // The `typeof` guard tolerates mocks in tests that don't implement the
+  // optional `setOnLevel` method on MicCapture.
+  if (typeof mic.setOnLevel === 'function') {
+    mic.setOnLevel((rms) => {
+      overlay.setMicLevel(rms);
+    });
+  }
   // Compose a PreloadAPI that ALSO routes IntentEmitter's optional showToast()
   // calls to the local OverlayRenderer (Blocco 3 — PTT safety nets surface a
   // user-visible reason via toast). The underlying preload bridge does not
@@ -421,6 +432,11 @@ export async function bootstrap(): Promise<BootHandle> {
     }
     if (previous === 'DICTATING' && state !== 'DICTATING') {
       overlay.setTranscribing(false);
+      // Reset the mic level meter so it doesn't keep showing a stale value.
+      // typeof guard tolerates mocks that don't implement the new method.
+      if (typeof overlay.setMicLevel === 'function') {
+        overlay.setMicLevel(0);
+      }
       void mic.stop();
     }
 

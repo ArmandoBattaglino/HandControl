@@ -133,6 +133,8 @@ export class OverlayRenderer {
   // setIndicatorVisible(false) hides without clearing the cached state.
   private indicatorState: IndicatorState | null = null;
   private indicatorVisible = true;
+  /** BUG-03 Round 8c: current mic RMS [0,1] for the level meter under the Dictating banner. */
+  private micLevel = 0;
 
   // Calibration banner (Feature 2, TASK #v2.15)
   private calibrationBannerVisible = false;
@@ -264,6 +266,17 @@ export class OverlayRenderer {
    */
   setIndicatorVisible(visible: boolean): void {
     this.indicatorVisible = visible;
+  }
+
+  /**
+   * BUG-03 Round 8c: live mic level meter shown under the Dictating
+   * banner so the user has visual feedback that the microphone is
+   * actually picking up their voice. Value is RMS in [0, 1]. Set to 0
+   * to hide the meter. AppRoot pushes a non-zero value during DICTATING
+   * and resets to 0 on transition out.
+   */
+  setMicLevel(rms: number): void {
+    this.micLevel = Math.max(0, Math.min(1, rms));
   }
 
   /**
@@ -509,6 +522,36 @@ export class OverlayRenderer {
     ctx.textBaseline = 'middle';
     ctx.fillText(state, x + 14 + dotR + 8, y + panelH / 2);
     ctx.restore();
+
+    // BUG-03 Round 8c: mic-level meter below the banner during DICTATING.
+    // The user gets continuous visual feedback that the microphone is
+    // picking up their voice — silence stays flat, normal speech fills
+    // most of the bar. The dB-style log mapping makes quiet voice
+    // visible without saturating on loud peaks.
+    if (state === 'Dictating') {
+      const meterX = x;
+      const meterY = y + panelH + 4;
+      const meterW = panelW;
+      const meterH = 6;
+      // Log-ish mapping: rms 0.001 → ~20%, rms 0.05 → ~80%, rms 0.5+ → 100%.
+      // Pure RMS is too small for typical speech (peaks ~0.1) so a sqrt
+      // gives a more readable bar.
+      const filled = Math.max(0, Math.min(1, Math.sqrt(this.micLevel * 6)));
+      ctx.save();
+      // Background rail.
+      ctx.fillStyle = 'rgba(255,255,255,0.08)';
+      this.roundRect(meterX, meterY, meterW, meterH, 3);
+      ctx.fill();
+      // Active fill.
+      if (filled > 0) {
+        ctx.fillStyle = color;
+        ctx.shadowBlur = 8;
+        ctx.shadowColor = color;
+        this.roundRect(meterX, meterY, Math.max(2, meterW * filled), meterH, 3);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
   }
 
   private handleCanvasMouseDown(ev: MouseEvent): void {

@@ -115,6 +115,14 @@ const CURSOR_THROTTLE_MS = 33; // ~30 Hz
 const SWIPE_WINDOW_MS = 300;
 const SWIPE_VELOCITY = 0.6; // normalized units / sec, dominant axis
 
+// BUG-03 Round 8d: double-fist toggle config.
+/** Total wall-clock window from first fist edge to the second fist edge. */
+const DOUBLE_FIST_WINDOW_MS = 700;
+/** Minimum fist hold (ms) for a fist edge to count — filters single-frame misclassifications. */
+const DOUBLE_FIST_MIN_HOLD_MS = 40;
+/** After a successful toggle, ignore further fist edges for this long so a still-held second fist doesn't immediately re-toggle. */
+const DOUBLE_FIST_TOGGLE_COOLDOWN_MS = 600;
+
 type HoldKey = GestureLabel | 'both_open' | 'left_fist';
 
 interface SwipeSample {
@@ -189,6 +197,26 @@ export class IntentEmitter {
   private dictationEnabled = false;
   /** Set true after the FIRST blocked fist hold so we toast once per session. */
   private dictationDisabledToastShown = false;
+
+  // ---- BUG-03 Round 8d: double-fist toggle for PTT --------------------------
+  // Replaces the "hold left fist" PTT model. The user must:
+  //   1. Show left fist briefly (≥40 ms = 1-2 frames so a single-frame
+  //      misclassification doesn't count).
+  //   2. Release the fist (left hand visible but NOT at `fist` label, OR
+  //      left hand absent).
+  //   3. Show left fist AGAIN within DOUBLE_FIST_WINDOW_MS of the FIRST fist.
+  // The same gesture toggles BOTH directions: idle → DICTATING and
+  // DICTATING → idle. This makes mid-dictation false positives much rarer
+  // (the user has to deliberately double-fist) and gives a clear, symmetric
+  // exit (no need to remember a different gesture).
+  /** Timestamp of the first fist edge in the current double-fist sequence. */
+  private firstFistAt: number | null = null;
+  /** Timestamp the first fist was released (sequence resets if not refistted in time). */
+  private firstFistReleasedAt: number | null = null;
+  /** Was the left hand at `fist` last frame? Used to detect rising edges. */
+  private leftFistLastFrame = false;
+  /** Cooldown after a successful toggle so the still-held second fist isn't re-counted. */
+  private dictateToggleCooldownUntil = 0;
 
   /** Wall time at which the current DICTATING session started; null when idle.
    *  Reset on every fist-release transition AND on any safety-net STOP. */
@@ -343,6 +371,12 @@ export class IntentEmitter {
     // frame to the detector regardless of mode and react when it fires.
     // -----------------------------------------------------------------------
     if (this.reclaimDetector.process(hands, tMs)) {
+      // BUG-03 Round 8d: the double-pinch is now ALSO an exit from
+      // DICTATING. When the user is in dictation, double-pinch acts as
+      // "stop dictation and resume hand control" in one gesture.
+      if (this.mode === 'DICTATING') {
+        this.forceDictateStop('Dettatura interrotta');
+      }
       if (typeof this.api.setControlSource === 'function') {
         this.api.setControlSource('HAND').catch(noop);
       }
@@ -405,35 +439,21 @@ export class IntentEmitter {
         : null;
     }
 
-    // Safety net: hard 30 s timeout while DICTATING.
+    // Safety net: hard timeout while DICTATING (default maxHoldMs = 10 s).
+    // Still applies in the toggle model — protects against a user forgetting
+    // to double-fist out, or a tracking dropout that prevents the exit gesture.
     if (this.mode === 'DICTATING' && this.pttStartedAt !== null
         && tMs - this.pttStartedAt > this.pttSafety.maxHoldMs) {
-      this.forceDictateStop('Dettatura terminata (timeout 30s)');
+      this.forceDictateStop('Dettatura terminata (timeout)');
     }
 
-    // Safety net: hand-lost grace. If the left hand has not been observed for
-    // longer than `handLostGraceMs`, end PTT. Tolerates brief MediaPipe
-    // dropouts via the configurable window (default 500 ms).
-    if (this.mode === 'DICTATING' && this.lastLeftHandSeenAt !== null
-        && tMs - this.lastLeftHandSeenAt > this.pttSafety.handLostGraceMs) {
-      this.forceDictateStop('Dettatura terminata (mano persa)');
-    }
-
-    // Safety net: cursor escape. If the right hand moves > X% within the
-    // configured window after DICTATING entry, treat as accidental and end
-    // PTT. We deliberately fall through to the cursor branch below so the
-    // user's intent (move the cursor) is honored on the same frame.
-    if (this.mode === 'DICTATING' && right && this.dictatingEntryRightTip
-        && this.pttStartedAt !== null
-        && tMs - this.pttStartedAt < this.pttSafety.cursorEscapeWindowMs) {
-      const dx = right.fingertip.x - this.dictatingEntryRightTip.x;
-      const dy = right.fingertip.y - this.dictatingEntryRightTip.y;
-      const delta = Math.sqrt(dx * dx + dy * dy);
-      if (delta > this.pttSafety.cursorEscapeDeltaPct) {
-        this.forceDictateStop('Dettatura interrotta (cursore attivo)');
-        // Fall through — the rest of process() will emit MOVE_CURSOR.
-      }
-    }
+    // BUG-03 Round 8d: the legacy "hand-lost grace" and "cursor escape"
+    // safety nets are NO LONGER applied. They were tuned for the old
+    // PTT-hold model where any hand-absence frame likely meant a fist
+    // release. With the toggle model the user is allowed to put the left
+    // hand down or move the right hand freely while DICTATING — they
+    // exit by deliberate double-fist OR double-pinch. The hard timeout
+    // above is the only remaining auto-exit.
 
     if (this.mode === 'DICTATING') {
       // Suppress cursor + click + shortcut emits during dictation (PRD §4.5).
@@ -513,62 +533,107 @@ export class IntentEmitter {
   // PTT dictation
   // -------------------------------------------------------------------------
 
+  /**
+   * BUG-03 Round 8d: PTT is now a TOGGLE driven by a left-hand DOUBLE-FIST.
+   * The hold-to-talk model produced too many false positives (a 600 ms
+   * fist hold still triggered when the user paused with curled fingers).
+   * Toggle semantics + a deliberate two-tap make accidental entries very
+   * unlikely, and the symmetric exit (same gesture) means there's no
+   * separate "release" gesture to remember.
+   *
+   * State machine for the double-fist sequence:
+   *   idle
+   *     → fist1-rising (left hand sees `fist` for ≥ DOUBLE_FIST_MIN_HOLD_MS)
+   *     → fist1-released (left hand no longer at `fist`, before window expires)
+   *     → fist2-rising (left hand sees `fist` again within DOUBLE_FIST_WINDOW_MS)
+   *     → TOGGLE FIRED, cooldown DOUBLE_FIST_TOGGLE_COOLDOWN_MS, back to idle.
+   *
+   * If at any point `tMs - firstFistAt > DOUBLE_FIST_WINDOW_MS` the sequence
+   * resets to idle.
+   */
   private handlePttHold(leftFist: boolean, tMs: number): void {
-    if (leftFist) {
-      const start = this.holdStart.left_fist ?? tMs;
-      if (this.holdStart.left_fist === undefined) this.holdStart.left_fist = start;
-      if (this.mode !== 'DICTATING'
-          && this.pttStartedAt === null
-          && tMs - start >= HOLD_THRESHOLDS_MS.PTT_GESTURE) {
-        // BUG-03 round 7: the master switch. When dictation is disabled
-        // (default), the fist gesture is a no-op. Surface a one-time
-        // toast so the user understands why nothing happens.
-        if (!this.dictationEnabled) {
-          if (!this.dictationDisabledToastShown) {
-            this.dictationDisabledToastShown = true;
-            if (typeof this.api.showToast === 'function') {
-              try {
-                this.api.showToast({
-                  level: 'info',
-                  message: 'Dettatura disattivata — attivala da Impostazioni (F2 → Vocale)',
-                  durationMs: 4000,
-                });
-              } catch {
-                // Toast surface failure must not affect the rest of the frame pipeline.
-              }
-            }
-          }
-          // Reset the hold so a continuous fist doesn't keep re-triggering
-          // the toast logic.
-          delete this.holdStart.left_fist;
-          return;
-        }
-        if (this.canFire('DICTATE', tMs, COOLDOWNS_MS.DICTATE)) {
-          this.cooldown.DICTATE = tMs;
-          this.mode = 'DICTATING';
-          this.pttStartedAt = tMs;
-          // Snapshot right-hand fingertip for the cursor-escape guard. We rely
-          // on the most recently classified frame's right hand; the closure
-          // below handles the absence-at-entry case (guard no-ops, re-arms if
-          // the right hand reappears later — see process()).
-          this.dictatingEntryRightTip = null;
-          this.api.dictateStart().catch(noop);
-        }
+    // Cooldown: ignore fist edges right after a toggle so a still-held
+    // second fist doesn't immediately re-fire.
+    if (tMs < this.dictateToggleCooldownUntil) {
+      this.leftFistLastFrame = leftFist;
+      return;
+    }
+
+    // Detect rising/falling edges using the previous-frame snapshot.
+    const fistRising = leftFist && !this.leftFistLastFrame;
+    const fistFalling = !leftFist && this.leftFistLastFrame;
+    this.leftFistLastFrame = leftFist;
+
+    // Window expiry — reset stale double-fist state.
+    if (this.firstFistAt !== null && tMs - this.firstFistAt > DOUBLE_FIST_WINDOW_MS) {
+      this.firstFistAt = null;
+      this.firstFistReleasedAt = null;
+    }
+
+    if (fistRising) {
+      if (this.firstFistAt === null) {
+        // First fist of a possible sequence.
+        this.firstFistAt = tMs;
+        this.firstFistReleasedAt = null;
+      } else if (this.firstFistReleasedAt !== null
+                 && tMs - this.firstFistReleasedAt >= DOUBLE_FIST_MIN_HOLD_MS - 1) {
+        // Second fist within the window — TOGGLE FIRED.
+        this.firstFistAt = null;
+        this.firstFistReleasedAt = null;
+        this.dictateToggleCooldownUntil = tMs + DOUBLE_FIST_TOGGLE_COOLDOWN_MS;
+        this.fireDictateToggle(tMs);
       }
-    } else {
-      const wasDictating = this.mode === 'DICTATING';
-      delete this.holdStart.left_fist;
-      // Releasing the fist clears the safety latch so the next fist hold can
-      // start a fresh DICTATING session.
-      if (this.pttStartedAt !== null && !wasDictating) {
-        // Safety nets had already forced STOP; this is the natural release —
-        // just clear the latch so a future hold re-arms.
-        this.pttStartedAt = null;
-      }
-      if (wasDictating) {
-        this.forceDictateStop(null);
+    } else if (fistFalling) {
+      // We require the first fist to have been held briefly before we
+      // count its release; otherwise a single-frame fist misclassification
+      // immediately followed by an idle frame would produce a "released"
+      // state with effectively zero hold and the next fist edge would
+      // count as the second tap.
+      if (this.firstFistAt !== null
+          && tMs - this.firstFistAt >= DOUBLE_FIST_MIN_HOLD_MS
+          && this.firstFistReleasedAt === null) {
+        this.firstFistReleasedAt = tMs;
+      } else if (this.firstFistAt !== null
+                 && tMs - this.firstFistAt < DOUBLE_FIST_MIN_HOLD_MS) {
+        // First fist was a flash-frame; don't count it as the first tap.
+        this.firstFistAt = null;
       }
     }
+  }
+
+  /**
+   * Toggle DICTATING ↔ idle. Called from handlePttHold when the
+   * double-fist sequence completes.
+   */
+  private fireDictateToggle(tMs: number): void {
+    if (this.mode === 'DICTATING') {
+      this.forceDictateStop(null);
+      return;
+    }
+    // Master switch (BUG-03 round 7) — surface a one-time toast if disabled.
+    if (!this.dictationEnabled) {
+      if (!this.dictationDisabledToastShown) {
+        this.dictationDisabledToastShown = true;
+        if (typeof this.api.showToast === 'function') {
+          try {
+            this.api.showToast({
+              level: 'info',
+              message: 'Dettatura disattivata — attivala da Impostazioni (F2 → Vocale)',
+              durationMs: 4000,
+            });
+          } catch {
+            // Toast surface failure must not affect the rest of the frame pipeline.
+          }
+        }
+      }
+      return;
+    }
+    if (!this.canFire('DICTATE', tMs, COOLDOWNS_MS.DICTATE)) return;
+    this.cooldown.DICTATE = tMs;
+    this.mode = 'DICTATING';
+    this.pttStartedAt = tMs;
+    this.dictatingEntryRightTip = null;
+    this.api.dictateStart().catch(noop);
   }
 
   /**

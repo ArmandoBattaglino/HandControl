@@ -176,6 +176,18 @@ export class STTService {
   }
 
   /**
+   * BUG-03 Round 8b: cheap synchronous predicate used by AppShell's
+   * `ensureSttReady` cache-invalidation logic. Returns true ONLY when the
+   * utility process is alive AND the model is loaded. After a native crash
+   * the `'exit'` handler in spawnUtility nulls `this.utility` and flips
+   * `modelReady` to false, so this returns false and AppShell will retry
+   * `init()` on the next PTT.
+   */
+  isReady(): boolean {
+    return this.modelReady && this.utility !== null;
+  }
+
+  /**
    * Resolve and validate the model file. Returns without throwing if the file
    * is missing — the service stays in a degraded `model_missing` state and
    * each subsequent `stop()` reports the failure via `cb.onResult`.

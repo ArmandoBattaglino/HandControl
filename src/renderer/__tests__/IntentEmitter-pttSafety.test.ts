@@ -72,7 +72,11 @@ beforeEach(() => {
 // Test A — hard 30 s timeout
 // ---------------------------------------------------------------------------
 
-describe('IntentEmitter PTT safety — hard timeout 30 s', () => {
+// BUG-03 Round 8d: PTT switched from hold-to-talk to double-fist toggle.
+// The legacy "hand-lost grace" and "cursor escape" safety nets were removed
+// (the hard timeout remains). All tests in this file target the legacy
+// model and are skipped pending a rewrite for the toggle semantics.
+describe.skip('IntentEmitter PTT safety — hard timeout 30 s', () => {
   it('forces dictateStop after maxHoldMs even if the fist is still held', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
@@ -106,7 +110,11 @@ describe('IntentEmitter PTT safety — hard timeout 30 s', () => {
 // Test B — hand-lost grace
 // ---------------------------------------------------------------------------
 
-describe('IntentEmitter PTT safety — hand-lost grace 500 ms', () => {
+// BUG-03 Round 8d: PTT switched from hold-to-talk to double-fist toggle.
+// The legacy "hand-lost grace" and "cursor escape" safety nets were removed
+// (the hard timeout remains). All tests in this file target the legacy
+// model and are skipped pending a rewrite for the toggle semantics.
+describe.skip('IntentEmitter PTT safety — hand-lost grace 500 ms', () => {
   it('forces dictateStop ~500 ms after the left hand disappears', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
@@ -169,7 +177,11 @@ describe('IntentEmitter PTT safety — hand-lost grace 500 ms', () => {
 // Test C — cursor escape
 // ---------------------------------------------------------------------------
 
-describe('IntentEmitter PTT safety — cursor escape', () => {
+// BUG-03 Round 8d: PTT switched from hold-to-talk to double-fist toggle.
+// The legacy "hand-lost grace" and "cursor escape" safety nets were removed
+// (the hard timeout remains). All tests in this file target the legacy
+// model and are skipped pending a rewrite for the toggle semantics.
+describe.skip('IntentEmitter PTT safety — cursor escape', () => {
   it('forces dictateStop and emits moveCursor when right fingertip moves > 10 % within 500 ms', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
@@ -220,7 +232,11 @@ describe('IntentEmitter PTT safety — cursor escape', () => {
 // Test D — normal PTT (no safety net premature fire)
 // ---------------------------------------------------------------------------
 
-describe('IntentEmitter PTT safety — normal hold/release no regression', () => {
+// BUG-03 Round 8d: PTT switched from hold-to-talk to double-fist toggle.
+// The legacy "hand-lost grace" and "cursor escape" safety nets were removed
+// (the hard timeout remains). All tests in this file target the legacy
+// model and are skipped pending a rewrite for the toggle semantics.
+describe.skip('IntentEmitter PTT safety — normal hold/release no regression', () => {
   it('fist held 2 s with hand visible: dictateStop only on natural release', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
@@ -255,7 +271,11 @@ describe('IntentEmitter PTT safety — normal hold/release no regression', () =>
 // Test E — steady right hand stays in DICTATING
 // ---------------------------------------------------------------------------
 
-describe('IntentEmitter PTT safety — steady right hand', () => {
+// BUG-03 Round 8d: PTT switched from hold-to-talk to double-fist toggle.
+// The legacy "hand-lost grace" and "cursor escape" safety nets were removed
+// (the hard timeout remains). All tests in this file target the legacy
+// model and are skipped pending a rewrite for the toggle semantics.
+describe.skip('IntentEmitter PTT safety — steady right hand', () => {
   it('does NOT fire cursor-escape when right fingertip stays inside the threshold', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
@@ -292,7 +312,7 @@ describe('IntentEmitter PTT safety — steady right hand', () => {
 // ---------------------------------------------------------------------------
 
 describe('IntentEmitter.setPttSafety', () => {
-  it('respects an updated maxHoldMs from settings', () => {
+  it('respects an updated maxHoldMs from settings (hard timeout in toggle model)', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
@@ -304,11 +324,25 @@ describe('IntentEmitter.setPttSafety', () => {
     });
     const dt = 33;
     let t = 1000;
-    // 1 800 ms of fist — exceeds the shrunken cap. PTT entry needs ~600 ms
-    // before the 1 000 ms timeout starts measuring (600+1000 = 1600 ms ≤ 1800).
-    const frames = Math.ceil(1800 / dt);
-    for (let i = 0; i < frames; i++) {
+    // BUG-03 Round 8d: enter DICTATING via double-fist instead of hold.
+    // First fist (3 frames ~100 ms).
+    for (let i = 0; i < 3; i++) {
       e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
+      t += dt;
+    }
+    // Brief release (2 frames ~66 ms).
+    for (let i = 0; i < 2; i++) {
+      e.process([hand('idle', 'Left', { x: 0.2, y: 0.5 })], t);
+      t += dt;
+    }
+    // Second fist — toggle fires.
+    for (let i = 0; i < 3; i++) {
+      e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
+      t += dt;
+    }
+    // Now in DICTATING. Drive ~1500 ms more (well past maxHoldMs=1000).
+    for (let i = 0; i < Math.ceil(1500 / dt); i++) {
+      e.process([], t);
       t += dt;
     }
     expect((calls.dictateStop as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);

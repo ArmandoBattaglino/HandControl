@@ -276,14 +276,23 @@ export async function bootstrap(): Promise<void> {
   // bootable even when the native whisper layer is unstable, and avoids
   // paying ~150MB RAM if the user never dictates. The trade-off is a
   // ~100-300ms latency on the first DICTATE_START.
-  // BUG-03 round 5: ensureSttReady is RETRY-FRIENDLY. The cached promise is
-  // only kept when init succeeded — on failure (worker spawn error, model
-  // load error, hash error, etc.) the cache is cleared so the NEXT
-  // dictation can re-attempt. Otherwise a transient failure (e.g. the
-  // very first PTT happening before the worker file finished bundling)
-  // would permanently disable dictation for the whole session.
+  // BUG-03 round 8b: ensureSttReady is now BOTH retry-friendly AND
+  // crash-aware.
+  //   - On init failure → clear cache, re-throw so .then() chain skips
+  //     stt.start(); next PTT retries from scratch.
+  //   - On utility CRASH (whisper.cpp native fail) → stt.isReady() flips
+  //     to false. Without checking that, the cached resolved promise
+  //     would still be returned, stt.start() would be called on a dead
+  //     handle, every dictation would fail with model_load_failed for
+  //     the rest of the session.
   let sttInitPromise: Promise<void> | null = null;
   const ensureSttReady = (): Promise<void> => {
+    // If the cached promise resolved and the service is genuinely ready,
+    // short-circuit. If the promise resolved but the service is NOT ready
+    // any more (utility died), drop the cache so we re-init below.
+    if (sttInitPromise && !stt.isReady()) {
+      sttInitPromise = null;
+    }
     if (!sttInitPromise) {
       sttInitPromise = stt.init().catch((err) => {
         const msg = err instanceof Error ? err.message : 'unknown';
@@ -293,9 +302,7 @@ export async function bootstrap(): Promise<void> {
           message: 'Motore vocale non disponibile — riprova',
           durationMs: 5000,
         });
-        // CLEAR the cache so the next start() retries init from scratch.
         sttInitPromise = null;
-        // Re-throw so the .then(() => stt.start()) chain skips start().
         throw err;
       });
     }
