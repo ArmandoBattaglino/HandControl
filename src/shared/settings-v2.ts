@@ -222,18 +222,20 @@ export const SettingsV2 = z.object({
   modelDownloadedSmall: z.boolean().default(false),
   pausedByDefault: z.boolean().default(false),
   /**
-   * BUG-03 round 7 (2026-05-05): master switch for the PTT dictation
-   * feature. Default OFF because whisper.cpp inside `whisper_init_state`
-   * still triggers STATUS_STACK_BUFFER_OVERRUN that kills the Electron
-   * main process — even though we now run transcribe in a Worker, a Node
-   * worker_threads is a THREAD, and a stack overrun in any thread kills
-   * the whole process. Until smart-whisper is moved into a real
-   * child_process / Electron UtilityProcess, leave the feature disabled
-   * by default so the false-positive fist gesture cannot brick the app.
-   * The user can re-enable from Settings (F2 → Vocale) when they're
-   * ready to dogfood it knowing it may crash.
+   * Master switch for the PTT dictation feature.
+   *
+   * BUG-03 round 7 (2026-05-05): introduced as default-OFF because the
+   * Worker-thread implementation still let STATUS_STACK_BUFFER_OVERRUN
+   * inside whisper.cpp kill the Electron main process.
+   *
+   * BUG-03 round 8 (2026-05-05): re-enabled (default true) after the
+   * refactor to `Electron.utilityProcess.fork()`. The whisper runtime now
+   * lives in a SEPARATE OS process; a native crash there can only kill
+   * the child, the main keeps running. Worst case is a categorised
+   * `transcribe_failed` toast and the next dictation respawns a fresh
+   * utility.
    */
-  dictationEnabled: z.boolean().default(false),
+  dictationEnabled: z.boolean().default(true),
   clickSoundVolume: z.number().min(0).max(1).default(0.3),
   filter: FilterSettings.default({}),
   /** Legacy fallback used by IntentEmitter when calibration is null. */

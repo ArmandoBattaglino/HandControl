@@ -62,25 +62,28 @@ const preloadOpts = {
 // whisper_init_state cannot kill the Electron main. The worker is bundled
 // separately as a standalone CJS file under dist/main/whisper-worker.js and
 // loaded by STTService via `new Worker(path.resolve(__dirname, 'whisper-worker.js'))`.
+// BUG-03 Round 8: smart-whisper lives in an Electron UtilityProcess
+// (separate OS process), so a STATUS_STACK_BUFFER_OVERRUN inside whisper.cpp
+// cannot kill the main. Bundled separately to dist/main/whisper-utility.js.
 /** @type {import('esbuild').BuildOptions} */
-const whisperWorkerOpts = {
+const whisperUtilityOpts = {
   ...baseOpts,
-  entryPoints: [resolve(__dirname, 'src/main/stt/whisper-worker.ts')],
-  outfile: resolve(__dirname, 'dist/main/whisper-worker.js'),
+  entryPoints: [resolve(__dirname, 'src/main/stt/whisper-utility.ts')],
+  outfile: resolve(__dirname, 'dist/main/whisper-utility.js'),
 };
 
 async function run() {
   if (watch) {
-    const [mainCtx, preloadCtx, workerCtx] = await Promise.all([
+    const [mainCtx, preloadCtx, utilityCtx] = await Promise.all([
       context(mainOpts),
       context(preloadOpts),
-      context(whisperWorkerOpts),
+      context(whisperUtilityOpts),
     ]);
-    await Promise.all([mainCtx.watch(), preloadCtx.watch(), workerCtx.watch()]);
-    console.log('[esbuild] watching main + preload + whisper-worker…');
+    await Promise.all([mainCtx.watch(), preloadCtx.watch(), utilityCtx.watch()]);
+    console.log('[esbuild] watching main + preload + whisper-utility…');
   } else {
-    await Promise.all([build(mainOpts), build(preloadOpts), build(whisperWorkerOpts)]);
-    console.log('[esbuild] main + preload + whisper-worker built.');
+    await Promise.all([build(mainOpts), build(preloadOpts), build(whisperUtilityOpts)]);
+    console.log('[esbuild] main + preload + whisper-utility built.');
   }
 }
 

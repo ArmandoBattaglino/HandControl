@@ -1,7 +1,7 @@
 # Bug #3 — Crash main process durante la dettatura (`STATUS_STACK_BUFFER_OVERRUN`)
 
 **Data apertura:** 2026-05-05
-**Stato:** **In test (Step 1 applicato) · 2026-05-05** — `electron-rebuild` di `smart-whisper` contro Electron 30 eseguito + log instrumentati. Da verificare con dogfood (causa più probabile: ABI mismatch).
+**Stato:** **In test (Round 8 — UtilityProcess refactor applicato) · 2026-05-05** — smart-whisper isolato in un processo OS separato via `Electron.utilityProcess.fork()`. Crash native non possono più killare il main. `dictationEnabled = true` di default. Da verificare con dogfood: 5-10 dettature consecutive.
 **Versione:** v0.2.0
 **Severità:** Alta (rompe completamente la dettatura)
 **Componenti:** `src/main/stt/STTService.ts`, native binding `smart-whisper`, modello whisper.cpp `ggml-base.bin`

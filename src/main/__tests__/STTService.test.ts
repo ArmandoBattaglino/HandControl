@@ -76,16 +76,16 @@ vi.mock('node:fs/promises', () => ({
 
 // Import AFTER vi.mock blocks so the mocks resolve.
 import { STTService, WHISPER_MODEL_HASHES } from '../stt/STTService';
-import type { WorkerFactory, WorkerHandle } from '../stt/STTService';
+import type { UtilityProcessFactory, UtilityProcessHandle } from '../stt/STTService';
 import * as crypto from 'node:crypto';
 
-// --- Fake Worker ----------------------------------------------------------
+// --- Fake UtilityProcess --------------------------------------------------
 //
-// A programmable in-memory Worker that mimics the node:worker_threads contract
-// just enough to drive STTService. Each test wires up the response behaviour
-// before calling stt.init() / stop().
+// A programmable in-memory stand-in for Electron's utilityProcess.fork()
+// return value, used by STTService. Each test wires up the response
+// behaviour before calling stt.init() / stop().
 
-interface FakeWorker extends WorkerHandle {
+interface FakeUtility extends UtilityProcessHandle {
   // Test-only knobs:
   /** Last 'init' message received. */
   lastInit: { modelPath: string } | null;
@@ -93,12 +93,10 @@ interface FakeWorker extends WorkerHandle {
   lastTranscribe: { language?: string; sampleCount: number } | null;
   /** Number of postMessage calls. */
   postCount: number;
-  /** Has terminate() been called? */
-  terminated: boolean;
-  /** Manually fire a message FROM the worker TO the parent. */
+  /** Has kill() been called? */
+  killed: boolean;
+  /** Manually fire a message FROM the utility TO the parent. */
   emitMessage(msg: unknown): void;
-  /** Manually fire 'error'. */
-  emitError(err: Error): void;
   /** Manually fire 'exit' with a code. */
   emitExit(code: number): void;
   /** When a transcribe arrives, automatically respond with these segments. */
@@ -111,9 +109,8 @@ interface FakeWorker extends WorkerHandle {
   setAutoReady(enable: boolean): void;
 }
 
-function makeFakeWorker(): FakeWorker {
+function makeFakeWorker(): FakeUtility {
   const messageListeners: Array<(msg: unknown) => void> = [];
-  const errorListeners: Array<(err: Error) => void> = [];
   const exitListeners: Array<(code: number) => void> = [];
 
   let autoReady = true;
@@ -121,11 +118,11 @@ function makeFakeWorker(): FakeWorker {
   let autoTranscribeError: string | null = null;
   let autoTranscribeCrash: number | null = null;
 
-  const worker: FakeWorker = {
+  const worker: FakeUtility = {
     lastInit: null,
     lastTranscribe: null,
     postCount: 0,
-    terminated: false,
+    killed: false,
     postMessage(msg: unknown): void {
       worker.postCount++;
       if (msg !== null && typeof msg === 'object') {
@@ -164,18 +161,14 @@ function makeFakeWorker(): FakeWorker {
     },
     on: ((event: string, listener: (...args: unknown[]) => void): void => {
       if (event === 'message') messageListeners.push(listener as (m: unknown) => void);
-      else if (event === 'error') errorListeners.push(listener as (e: Error) => void);
       else if (event === 'exit') exitListeners.push(listener as (c: number) => void);
-    }) as WorkerHandle['on'],
-    async terminate(): Promise<number> {
-      worker.terminated = true;
-      return 0;
+    }) as UtilityProcessHandle['on'],
+    kill(): boolean {
+      worker.killed = true;
+      return true;
     },
     emitMessage(msg: unknown): void {
       for (const l of messageListeners) l(msg);
-    },
-    emitError(err: Error): void {
-      for (const l of errorListeners) l(err);
     },
     emitExit(code: number): void {
       for (const l of exitListeners) l(code);
@@ -202,8 +195,8 @@ function makeFakeWorker(): FakeWorker {
   return worker;
 }
 
-let lastFakeWorker: FakeWorker | null = null;
-function fakeWorkerFactory(): WorkerFactory {
+let lastFakeWorker: FakeUtility | null = null;
+function fakeWorkerFactory(): UtilityProcessFactory {
   return () => {
     const w = makeFakeWorker();
     lastFakeWorker = w;
@@ -543,6 +536,6 @@ describe('STTService.dispose', () => {
     await stt.dispose();
     await stt.dispose();
 
-    expect(w?.terminated).toBe(true);
+    expect(w?.killed).toBe(true);
   });
 });

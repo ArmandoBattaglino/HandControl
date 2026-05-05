@@ -40,12 +40,11 @@
  * Italian + English mixing is supported by Whisper's multilingual base model.
  */
 
-import { app } from 'electron';
+import { app, utilityProcess } from 'electron';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
 import * as crypto from 'node:crypto';
-import { Worker } from 'node:worker_threads';
 
 /**
  * Pinned SHA-256 hashes for the canonical ggml-* whisper.cpp models. The
@@ -111,28 +110,30 @@ type STTErrorCode =
   | 'transcribe_failed';
 
 /**
- * BUG-03 (Step 4): factory used by tests/AppShell to override Worker construction.
- * Production code uses the default `node:worker_threads` Worker. Tests pass a
- * fake to avoid spawning the smart-whisper native runtime.
+ * BUG-03 Round 8: factory used by tests/AppShell to override the
+ * UtilityProcess construction. Production code uses Electron's
+ * `utilityProcess.fork`, which spawns a SEPARATE OS process — a native
+ * crash inside smart-whisper / whisper.cpp cannot kill the Electron main.
+ * Tests pass a fake to avoid spawning the actual native runtime.
+ *
+ * Naming: kept generic (`UtilityProcessHandle`) so a future migration
+ * (e.g. to child_process.fork) can swap the factory without touching
+ * STTService callers.
  */
-export interface WorkerHandle {
-  postMessage(msg: unknown, transferList?: Transferable[]): void;
+export interface UtilityProcessHandle {
+  postMessage(msg: unknown): void;
   on(event: 'message', listener: (msg: unknown) => void): void;
-  on(event: 'error', listener: (err: Error) => void): void;
   on(event: 'exit', listener: (code: number) => void): void;
-  terminate(): Promise<number>;
+  /** Synchronously terminate the process. Returns true if signal was sent. */
+  kill(): boolean;
 }
-export type WorkerFactory = (workerPath: string) => WorkerHandle;
+export type UtilityProcessFactory = (modulePath: string) => UtilityProcessHandle;
 
-const defaultWorkerFactory: WorkerFactory = (workerPath: string) =>
-  new Worker(workerPath, {
-    // BUG-03: maximised stack to absorb whisper.cpp's worst-case
-    // allocations inside whisper_init_state / whisper_full. Default Node
-    // thread stack on Windows is ~1 MB, which whisper.cpp regularly
-    // overruns under specific input shapes — observed crash code
-    // 0xC0000409 / STATUS_STACK_BUFFER_OVERRUN.
-    resourceLimits: { stackSizeMb: 16 },
-  }) as unknown as WorkerHandle;
+const defaultUtilityFactory: UtilityProcessFactory = (modulePath: string) =>
+  utilityProcess.fork(modulePath, [], {
+    serviceName: 'handcontrol-whisper',
+    stdio: 'ignore',
+  }) as unknown as UtilityProcessHandle;
 
 export class STTService {
   /** True only when init succeeded. False when model was missing or hash mismatched. */
@@ -152,23 +153,26 @@ export class STTService {
    * doesn't try to read a partial buffer. */
   private transcribing = false;
 
-  /** BUG-03: persistent Worker that owns the smart-whisper handle. */
-  private worker: WorkerHandle | null = null;
-  /** Resolves once the worker reports `'ready'` after the init message. */
-  private workerReady: Promise<void> | null = null;
+  /**
+   * BUG-03 Round 8: persistent Electron UtilityProcess that owns the
+   * smart-whisper handle. Replaces the previous Worker thread (round 4).
+   */
+  private utility: UtilityProcessHandle | null = null;
+  /** Resolves once the utility reports `'ready'` after the init message. */
+  private utilityReady: Promise<void> | null = null;
   /** Pending transcribe response handler — non-null while a transcribe is in flight. */
   private pendingTranscribe: {
     resolve: (segments: Array<{ text: string }>) => void;
     reject: (err: Error) => void;
   } | null = null;
-  private readonly workerFactory: WorkerFactory;
+  private readonly utilityFactory: UtilityProcessFactory;
 
   constructor(
     private readonly opts: STTServiceOpts,
     private readonly cb: STTServiceCallbacks,
-    workerFactory?: WorkerFactory,
+    utilityFactory?: UtilityProcessFactory,
   ) {
-    this.workerFactory = workerFactory ?? defaultWorkerFactory;
+    this.utilityFactory = utilityFactory ?? defaultUtilityFactory;
   }
 
   /**
@@ -213,18 +217,18 @@ export class STTService {
       throw new Error('whisper_model_hash_mismatch');
     }
 
-    // Hash OK (or pending) — boot the Worker.
+    // Hash OK (or pending) — boot the UtilityProcess.
     try {
-      await this.spawnWorker(modelPath);
+      await this.spawnUtility(modelPath);
       this.modelReady = true;
       this.notReadyReason = null;
       if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
         // eslint-disable-next-line no-console
-        console.info(`[bug03-stt] init OK — worker ready`);
+        console.info(`[bug03-stt] init OK — utility process ready`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'unknown';
-      console.error(`[STTService] worker init failed: ${msg}`);
+      console.error(`[STTService] utility init failed: ${msg}`);
       this.modelReady = false;
       this.notReadyReason = 'model_load_failed';
       this.emitToast('error', 'Errore di caricamento del motore vocale', 5000);
@@ -235,30 +239,34 @@ export class STTService {
   }
 
   /**
-   * BUG-03: spawn the whisper Worker and wait for its `'ready'` message.
-   * Wires up message/error/exit handlers. If the worker dies later (native
-   * crash inside whisper.cpp), `handleWorkerExit` rejects any pending
-   * transcribe with `transcribe_failed` and clears `this.worker` so the
-   * NEXT dictation re-spawns a fresh worker.
+   * BUG-03 Round 8: spawn the whisper UtilityProcess and wait for its
+   * `'ready'` message. Wires up message/exit handlers. If the utility
+   * process dies later (native crash inside whisper.cpp — STATUS_STACK_BUFFER_OVERRUN
+   * is the typical case), the `'exit'` handler rejects any pending
+   * transcribe with `transcribe_failed` and clears `this.utility` so the
+   * NEXT dictation re-spawns a fresh process.
+   *
+   * THE LOAD-BEARING GUARANTEE: the UtilityProcess is a SEPARATE OS
+   * process. A native crash in whisper.cpp can only kill that child;
+   * the Electron main keeps running.
    */
-  private spawnWorker(modelPath: string): Promise<void> {
-    const workerPath = this.resolveWorkerPath();
+  private spawnUtility(modelPath: string): Promise<void> {
+    const utilityPath = this.resolveUtilityPath();
     if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
       // eslint-disable-next-line no-console
-      console.info(`[bug03-stt] spawning worker from path=${workerPath}`);
+      console.info(`[bug03-stt] spawning utility from path=${utilityPath}`);
     }
-    // BUG-03 round 6: pre-flight existence check. If the worker bundle is
-    // missing (esbuild watch hasn't produced it yet, or path resolution is
-    // wrong), fail fast with a clear error instead of letting the Worker
-    // ctor throw the opaque "Cannot find module" message.
-    if (!fsSync.existsSync(workerPath)) {
-      const msg = `worker bundle missing at ${workerPath}`;
+    // Pre-flight existence check. If the utility bundle is missing
+    // (esbuild watch hasn't produced it yet, or path resolution is wrong),
+    // fail fast with a clear error instead of an opaque "Cannot find module".
+    if (!fsSync.existsSync(utilityPath)) {
+      const msg = `utility bundle missing at ${utilityPath}`;
       console.error(`[STTService] ${msg}`);
       return Promise.reject(new Error(msg));
     }
-    const worker = this.workerFactory(workerPath);
-    this.worker = worker;
-    this.workerReady = new Promise<void>((resolve, reject) => {
+    const utility = this.utilityFactory(utilityPath);
+    this.utility = utility;
+    this.utilityReady = new Promise<void>((resolve, reject) => {
       let settled = false;
       const onMessage = (msg: unknown): void => {
         if (msg === null || typeof msg !== 'object') return;
@@ -288,76 +296,66 @@ export class STTService {
           return;
         }
       };
-      worker.on('message', onMessage);
-      worker.on('error', (err: Error) => {
-        console.error(`[STTService] worker error: ${err.message}`);
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
-        this.pendingTranscribe?.reject(err);
-        this.pendingTranscribe = null;
-      });
-      worker.on('exit', (code: number) => {
-        // BUG-03 the load-bearing guarantee: this is where a native crash
-        // inside whisper.cpp lands. The MAIN process keeps running. We
-        // surface a categorised failure to any in-flight transcribe and
-        // null out the handle so the next dictation can respawn cleanly.
+      utility.on('message', onMessage);
+      utility.on('exit', (code: number) => {
+        // THE LOAD-BEARING GUARANTEE: this is where a native crash inside
+        // whisper.cpp lands. The MAIN process keeps running. We surface a
+        // categorised failure to any in-flight transcribe and null out the
+        // handle so the next dictation can respawn a fresh utility.
         const isCrash = code !== 0;
         if (process.env['HANDCONTROL_LOG_LEVEL'] === 'debug') {
           // eslint-disable-next-line no-console
-          console.error(`[bug03-worker] exit code=${code}`);
+          console.error(`[bug03-utility] exit code=${code}`);
         }
         if (isCrash) {
-          console.error(`[STTService] worker exited with code ${code} (likely native crash)`);
-          this.pendingTranscribe?.reject(new Error(`worker_crashed_code_${code}`));
+          console.error(`[STTService] utility exited with code ${code} (likely native crash — main is fine)`);
+          this.pendingTranscribe?.reject(new Error(`utility_crashed_code_${code}`));
           this.pendingTranscribe = null;
           if (!settled) {
             settled = true;
-            reject(new Error(`worker_crashed_code_${code}`));
+            reject(new Error(`utility_crashed_code_${code}`));
           }
         }
-        // Clear handle so spawnWorker() can rebuild fresh.
-        if (this.worker === worker) {
-          this.worker = null;
-          this.workerReady = null;
+        // Clear handle so spawnUtility() can rebuild fresh.
+        if (this.utility === utility) {
+          this.utility = null;
+          this.utilityReady = null;
           this.modelReady = false;
         }
       });
-      worker.postMessage({ type: 'init', modelPath });
+      utility.postMessage({ type: 'init', modelPath });
     });
-    return this.workerReady;
+    return this.utilityReady;
   }
 
   /**
-   * BUG-03: locate the whisper-worker bundle. In dev, esbuild produces it
-   * next to the main bundle (`dist/main/whisper-worker.js`). In packaged
-   * builds, it lives under `app.asar.unpacked/dist/main/whisper-worker.js`
-   * (same asarUnpack rules as MediaPipe assets — Worker thread loads can't
-   * read from inside the asar archive).
+   * BUG-03 Round 8: locate the whisper-utility bundle. In dev, esbuild
+   * produces it next to the main bundle (`dist/main/whisper-utility.js`).
+   * In packaged builds, it lives under
+   * `app.asar.unpacked/dist/main/whisper-utility.js` — `utilityProcess.fork`
+   * cannot read from inside `app.asar` (same constraint as MediaPipe assets
+   * and the previous Worker thread).
    *
-   * IMPORTANT: `process.resourcesPath` is set in BOTH dev and packaged
-   * Electron; in dev it points to `node_modules/electron/dist/resources/`,
-   * which has nothing to do with our app. The correct discriminator is
-   * `app.isPackaged` (false in dev, true in the .exe).
+   * Discriminator is `app.isPackaged`. `process.resourcesPath` is set in
+   * BOTH dev and packaged Electron; in dev it points to
+   * `node_modules/electron/dist/resources/`, which has nothing to do with
+   * our app.
    */
-  private resolveWorkerPath(): string {
+  private resolveUtilityPath(): string {
     if (app.isPackaged && process.resourcesPath) {
       return path.join(
         process.resourcesPath,
         'app.asar.unpacked',
         'dist',
         'main',
-        'whisper-worker.js',
+        'whisper-utility.js',
       );
     }
     // Dev: resolve relative to the dist/main/index.js location.
-    // `require.main?.filename` is set by Electron when main is loaded; if
-    // somehow it's not, fall back to process.cwd().
     const baseDir = require.main?.filename
       ? path.dirname(require.main.filename)
       : path.join(process.cwd(), 'dist', 'main');
-    return path.join(baseDir, 'whisper-worker.js');
+    return path.join(baseDir, 'whisper-utility.js');
   }
 
   /** Begin a new dictation — clears any leftover chunks and arms the buffer. */
@@ -421,9 +419,9 @@ export class STTService {
   async stop(): Promise<void> {
     this.active = false;
 
-    // If init() never readied the model OR the worker died and hasn't been
+    // If init() never readied the model OR the utility died and hasn't been
     // respawned yet, fail fast with the categorised reason.
-    if (!this.modelReady || !this.worker) {
+    if (!this.modelReady || !this.utility) {
       const reason = this.notReadyReason ?? 'model_load_failed';
       this.chunks = [];
       this.bufferedSamples = 0;
@@ -469,7 +467,7 @@ export class STTService {
       // transcribe. We receive it back as a list of plain segments, hand it
       // to `cb.injectText`, then null all references. We never log the text.
       const language = this.opts.language === 'auto' ? undefined : this.opts.language;
-      const segments = await this.runWorkerTranscribe(float, language);
+      const segments = await this.runUtilityTranscribe(float, language);
       if (debug) {
         // eslint-disable-next-line no-console
         console.info(
@@ -521,18 +519,18 @@ export class STTService {
     this.active = false;
     this.chunks = [];
     this.bufferedSamples = 0;
-    if (this.worker) {
+    if (this.utility) {
       try {
-        // Ask the worker to release whisper cleanly; we DON'T await its
-        // exit (terminate forcefully if shutdown takes too long).
-        this.worker.postMessage({ type: 'shutdown' });
-        await this.worker.terminate();
+        // Ask the utility to release whisper cleanly; we DON'T await its
+        // exit (kill forcefully if shutdown takes too long).
+        this.utility.postMessage({ type: 'shutdown' });
+        this.utility.kill();
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'unknown';
-        console.warn(`[STTService] dispose: worker terminate threw: ${msg}`);
+        console.warn(`[STTService] dispose: utility kill threw: ${msg}`);
       }
-      this.worker = null;
-      this.workerReady = null;
+      this.utility = null;
+      this.utilityReady = null;
     }
     this.pendingTranscribe?.reject(new Error('disposed'));
     this.pendingTranscribe = null;
@@ -540,23 +538,25 @@ export class STTService {
   }
 
   /**
-   * BUG-03: send the audio to the worker and await one `result` /
-   * `transcribe-error` reply. Will reject if the worker crashes mid-call
-   * (handled by the `worker.on('exit')` handler installed in spawnWorker).
+   * BUG-03 Round 8: send the audio to the utility process and await one
+   * `result` / `transcribe-error` reply. Will reject if the utility
+   * crashes mid-call (handled by the `utility.on('exit')` handler in
+   * spawnUtility).
    *
-   * Float32 is transferred via the structuredClone transferList so the
-   * underlying ArrayBuffer is moved (zero-copy) into the worker. After
-   * postMessage `float.buffer` is detached in this process — we never
-   * touch it again.
+   * Note: Electron's `utilityProcess.postMessage` does NOT support an
+   * explicit transferList argument like Node Worker threads. ArrayBuffer
+   * payloads are serialized via structuredClone (full copy in/out). For
+   * the typical PTT length (≤ 10 s × 16 kHz × 4 bytes = 640 KB) this is
+   * a sub-millisecond cost — acceptable.
    */
-  private runWorkerTranscribe(
+  private runUtilityTranscribe(
     float: Float32Array,
     language: string | undefined,
   ): Promise<Array<{ text: string }>> {
     return new Promise((resolve, reject) => {
-      const worker = this.worker;
-      if (!worker) {
-        reject(new Error('no_worker'));
+      const utility = this.utility;
+      if (!utility) {
+        reject(new Error('no_utility'));
         return;
       }
       if (this.pendingTranscribe) {
@@ -564,16 +564,11 @@ export class STTService {
         return;
       }
       this.pendingTranscribe = { resolve, reject };
-      worker.postMessage(
-        {
-          type: 'transcribe',
-          float32: float.buffer,
-          language,
-        },
-        // Transfer the underlying buffer so the worker takes ownership and
-        // the parent process can't accidentally retain it.
-        [float.buffer as unknown as Transferable],
-      );
+      utility.postMessage({
+        type: 'transcribe',
+        float32: float.buffer,
+        language,
+      });
     });
   }
 

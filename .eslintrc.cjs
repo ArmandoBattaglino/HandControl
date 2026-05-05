@@ -83,9 +83,13 @@ module.exports = {
       },
     },
     {
-      // STTService is allowed to import smart-whisper (legacy, kept while the
-      // worker-based path is hardened) AND the whisper-worker entry point.
-      files: ['src/main/stt/STTService.ts', 'src/main/stt/whisper-worker.ts'],
+      // STTService and whisper-utility are the only files allowed to import
+      // smart-whisper. BUG-03 Round 8: smart-whisper runs inside the
+      // whisper-utility entry point as a separate Electron UtilityProcess.
+      files: [
+        'src/main/stt/STTService.ts',
+        'src/main/stt/whisper-utility.ts',
+      ],
       rules: {
         'no-restricted-imports': ['error', {
           paths: [
