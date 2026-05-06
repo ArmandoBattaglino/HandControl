@@ -1,26 +1,20 @@
 /**
  * ShortcutGuard — PRD §11.14, MUST-S-08.
  *
- * Registers Electron's `globalShortcut.register('Escape', ...)` to provide
- * the panic-exit safety net. When the user presses physical Escape:
- *   1. `OSController.panicReleaseAll()` runs first — clears any stuck modifier
- *      or mouse button BEFORE the app starts tearing down.
- *   2. A toast (`level:'warn'`) is emitted so the renderer (if still alive)
- *      shows a brief "Panic exit triggered" indicator.
- *   3. The injected `onPanic` callback fires (typically `app.quit()`).
+ * Registers Electron's `globalShortcut.register('Escape', ...)` come
+ * safety-net per modificatori bloccati. Quando l'utente preme Escape:
+ *   1. `OSController.panicReleaseAll()` rilascia tutti gli 8 modificatori
+ *      e l'eventuale mouse-button held.
+ *   2. Toast warn ("Panic: tasti rilasciati") notifica l'utente.
+ *   3. Callback `onPanic` (context-aware in AppShell — esce dalla dettatura
+ *      o no-op; NON chiude più l'app per evitare quit accidentali).
  *
- * The panic release MUST run before the quit because Electron's `app.quit()`
- * tears down the Node-side panicReleaseAll path within milliseconds; if the
- * user's keyboard state has a stuck modifier at that moment, it remains
- * stuck on the host OS after the app is gone.
+ * Per Research C insight #3, AppShell esegue `panicReleaseAll()` anche
+ * allo startup (sweep). ShortcutGuard NON lo fa qui — è responsabilità
+ * di AppShell. Questa classe gestisce solo l'hotkey Escape in-flight.
  *
- * Per Research C insight #3, AppShell additionally runs `panicReleaseAll()`
- * at startup (sweep). ShortcutGuard does NOT do that here — startup sweep
- * is AppShell's responsibility. This class only handles the in-flight
- * Escape hotkey.
- *
- * The toast emitter is injected via the constructor (not optional) — without
- * it the user has no visual feedback that panic exit was triggered.
+ * Il toast emitter è iniettato dal constructor (non opzionale) — senza
+ * di lui l'utente non avrebbe feedback visivo del panic.
  */
 
 import { globalShortcut } from 'electron';
@@ -85,7 +79,7 @@ export class ShortcutGuard {
     try {
       this.emitToast({
         level: 'warn',
-        message: 'Panic exit triggered',
+        message: 'Panic: tasti rilasciati',
         durationMs: 2000,
       });
     } catch {

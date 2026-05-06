@@ -99,8 +99,35 @@ describe('migrateSettings — v1 → v2', () => {
     expect(v2.model).toBe('base'); // BUG-03 Round 10: default back to base
     expect(v2.modelDownloadedSmall).toBe(false);
     expect(v2.clickSoundVolume).toBeCloseTo(0.3);
-    expect(v2.filter.mincutoff).toBeCloseTo(1.0);
-    expect(v2.filter.beta).toBeCloseTo(0.007);
+    // cursor-smoothness-optimization AC-2: re-tuned defaults.
+    expect(v2.filter.mincutoff).toBeCloseTo(1.5);
+    expect(v2.filter.beta).toBeCloseTo(0.1);
+  });
+
+  it('lifts the legacy exact One-Euro defaults (1.0/0.007) to the new defaults (1.5/0.1) on v1→v2', () => {
+    // AC-2.5: a user who never customized smoothing sees the better feel
+    // automatically; if they had typed 1.0 explicitly they re-get the new
+    // recommended value (acceptable false-positive — slider is reachable).
+    const v1 = {
+      schemaVersion: 1,
+      filter: { mincutoff: 1.0, beta: 0.007, dcutoff: 1.0 },
+    };
+    const v2 = migrateSettings(v1);
+    expect(v2.filter.mincutoff).toBeCloseTo(1.5);
+    expect(v2.filter.beta).toBeCloseTo(0.1);
+    expect(v2.filter.dcutoff).toBeCloseTo(1.0);
+  });
+
+  it('preserves a custom v1 filter value across migration (does NOT lift)', () => {
+    // AC-2.5: any value that is NOT the exact old default is treated as
+    // user-customized and passes through untouched.
+    const v1 = {
+      schemaVersion: 1,
+      filter: { mincutoff: 0.8, beta: 0.05, dcutoff: 1.0 },
+    };
+    const v2 = migrateSettings(v1);
+    expect(v2.filter.mincutoff).toBeCloseTo(0.8);
+    expect(v2.filter.beta).toBeCloseTo(0.05);
   });
 });
 

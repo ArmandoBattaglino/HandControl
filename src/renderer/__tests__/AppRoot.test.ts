@@ -34,6 +34,10 @@ vi.mock('../tracking/HandTracker', () => ({
     onFrame: trackerOnFrameMock,
     dispose: trackerDisposeMock,
     getFps: vi.fn(() => 30),
+    // cursor-smoothness-optimization AC-3.5: AppRoot reads the delegate after
+    // init() to surface a CPU-fallback toast. Tests don't care about the
+    // result; just need the method to exist and return a typed value.
+    getActiveDelegate: vi.fn(() => 'GPU' as const),
   })),
 }));
 

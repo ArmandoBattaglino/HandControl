@@ -312,7 +312,7 @@ describe.skip('IntentEmitter PTT safety — steady right hand', () => {
 // ---------------------------------------------------------------------------
 
 describe('IntentEmitter.setPttSafety', () => {
-  it('respects an updated maxHoldMs from settings (hard timeout in toggle model)', () => {
+  it('respects an updated maxHoldMs from settings (hard timeout in press-and-hold model)', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
@@ -324,30 +324,15 @@ describe('IntentEmitter.setPttSafety', () => {
     });
     const dt = 33;
     let t = 1000;
-    // BUG-03 Round 8e: enter DICTATING via double-fist (toggle fires on
-    // fist2 FALLING). First fist hold (5 frames ~165 ms).
-    for (let i = 0; i < 5; i++) {
+    // BUG-04: enter DICTATING via press-and-hold (fist held >= MIN_HOLD ~120ms).
+    for (let i = 0; i < 6; i++) {
       e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
       t += dt;
     }
-    // Brief release (3 frames ~100 ms).
-    for (let i = 0; i < 3; i++) {
-      e.process([hand('idle', 'Left', { x: 0.2, y: 0.5 })], t);
-      t += dt;
-    }
-    // Second fist hold (5 frames).
-    for (let i = 0; i < 5; i++) {
-      e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
-      t += dt;
-    }
-    // Second release — TOGGLE FIRES.
-    for (let i = 0; i < 2; i++) {
-      e.process([hand('idle', 'Left', { x: 0.2, y: 0.5 })], t);
-      t += dt;
-    }
-    // Now in DICTATING. Drive ~1500 ms more (well past maxHoldMs=1000).
+    // Now DICTATING. Keep holding fist for > maxHoldMs (1000 ms) — the hard
+    // timeout safety net should fire even though the fist is still held.
     for (let i = 0; i < Math.ceil(1500 / dt); i++) {
-      e.process([], t);
+      e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
       t += dt;
     }
     expect((calls.dictateStop as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);

@@ -200,12 +200,44 @@ export const StateIndicatorConfig = z.object({
 export type StateIndicatorConfig = z.infer<typeof StateIndicatorConfig>;
 
 // ---------------------------------------------------------------------------
+// CursorAccelConfig (cursor-smoothness-optimization Phase 3).
+// Velocity-dependent gain applied to the filtered fingertip delta from screen
+// center BEFORE the X-mirror + activeRect remap. With acceleration on, slow
+// motions (vMin) keep `baseGain=1.0` for precision; fast motions (≥vMax) get
+// `baseGain + accelGain` for full-screen traversal. The smoothstep curve
+// blends between for a natural "pointer feel".
+//
+// Velocity is measured in normalized-units per second (i.e. [0,1] coords / s).
+// Default 0.05 / 0.5: typical cursor hover ~0.03 u/s; flick across screen
+// ~0.6-1.0 u/s. accelGain=1.5 means a flick covers 2.5× more screen distance
+// than the same physical hand motion at low velocity.
+// ---------------------------------------------------------------------------
+
+export const CursorAccelConfig = z.object({
+  // Default OFF: la formulazione positional-gain attuale (espansione attorno
+  // al centro 0.5 con gain proporzionale alla speed-EMA) causa overshoot
+  // visibile come "avanti e indietro" quando la velocità cambia rapidamente.
+  // Una formulazione delta-based più stabile è in TODO; finché non è
+  // implementata, l'accelerazione resta opt-in via slider in Avanzate.
+  enabled: z.boolean().default(false),
+  baseGain: z.number().min(0.5).max(2.0).default(1.0),
+  accelGain: z.number().min(0.0).max(3.0).default(1.5),
+  vMin: z.number().min(0.001).max(0.5).default(0.05),
+  vMax: z.number().min(0.05).max(2.0).default(0.5),
+});
+export type CursorAccelConfig = z.infer<typeof CursorAccelConfig>;
+
+// ---------------------------------------------------------------------------
 // FilterSettings — One-Euro filter parameters (v1, preserved verbatim).
 // ---------------------------------------------------------------------------
 
+// cursor-smoothness-optimization AC-2: defaults re-tuned 1.0/0.007 → 1.5/0.1.
+// Old default users get the new values opportunistically via the migration
+// branch in `migrateSettings` (which detects "==exact old default" and lifts
+// to the new default; any custom value the user typed is preserved).
 export const FilterSettings = z.object({
-  mincutoff: z.number().default(1.0),
-  beta: z.number().default(0.007),
+  mincutoff: z.number().default(1.5),
+  beta: z.number().default(0.1),
   dcutoff: z.number().default(1.0),
 });
 export type FilterSettings = z.infer<typeof FilterSettings>;
@@ -226,6 +258,13 @@ export const SettingsV2 = z.object({
   model: z.enum(['tiny', 'base', 'small']).default('base'),
   modelDownloadedSmall: z.boolean().default(false),
   pausedByDefault: z.boolean().default(false),
+  /**
+   * Master switch per il gesto "entrambe le mani aperte ≥ 1500ms → PAUSED".
+   * Default OFF: in dogfood scattava troppo facilmente (l'utente teneva
+   * naturalmente entrambe le mani aperte mentre gesticolava o appoggiava le
+   * mani). L'utente può riattivarlo da Settings → Avanzate.
+   */
+  pauseGestureEnabled: z.boolean().default(false),
   /**
    * Master switch for the PTT dictation feature.
    *
@@ -265,6 +304,9 @@ export const SettingsV2 = z.object({
   mouseDetect: MouseDetectConfig.default({}),
   pttSafety: PttSafetyConfig.default({}),
   stateIndicator: StateIndicatorConfig.default({}),
+
+  // --- cursor-smoothness-optimization Phase 3 ---
+  cursorAccel: CursorAccelConfig.default({}),
 });
 export type SettingsV2 = z.infer<typeof SettingsV2>;
 
@@ -320,11 +362,46 @@ export function migrateSettings(input: unknown): SettingsV2 {
         m['requiredStreak'] = 8;
       }
     }
+    // cursor-smoothness-optimization AC-2.5: lift the OLD One-Euro defaults
+    // (1.0 / 0.007) to the new defaults (1.5 / 0.1) ONLY when the stored
+    // value is exactly the old default — preserves any user customization.
+    const flt = obj['filter'];
+    if (flt !== null && typeof flt === 'object') {
+      const f = flt as Record<string, unknown>;
+      if (f['mincutoff'] === 1.0) f['mincutoff'] = 1.5;
+      if (f['beta'] === 0.007) f['beta'] = 0.1;
+    }
+    // cursor-smoothness-optimization Phase 3 reverted: la formulazione
+    // positional-gain causava overshoot ("cursore avanti e indietro"). Forziamo
+    // OFF su tutti i settings esistenti che hanno il vecchio default
+    // `enabled: true` con i valori-default originari intatti — un utente che
+    // l'aveva esplicitamente attivata e tunata mantiene la sua configurazione.
+    const ca = obj['cursorAccel'];
+    if (ca !== null && typeof ca === 'object') {
+      const a = ca as Record<string, unknown>;
+      const isPristineOldDefault = a['enabled'] === true
+        && a['baseGain'] === 1.0
+        && a['accelGain'] === 1.5
+        && a['vMin'] === 0.05
+        && a['vMax'] === 0.5;
+      if (isPristineOldDefault) a['enabled'] = false;
+    }
     return SettingsV2.parse(obj);
   }
 
   // v1 (schemaVersion 1, or missing entirely). Copy known fields, fill the rest.
   const v1Filter = obj['filter'];
+  // cursor-smoothness-optimization AC-2.5: when migrating a v1 doc with the
+  // OLD exact defaults, lift to the new defaults. Custom values pass through.
+  const liftedFilter: unknown =
+    typeof v1Filter === 'object' && v1Filter !== null
+      ? { ...(v1Filter as Record<string, unknown>) }
+      : { mincutoff: 1.5, beta: 0.1, dcutoff: 1.0 };
+  if (liftedFilter && typeof liftedFilter === 'object') {
+    const f = liftedFilter as Record<string, unknown>;
+    if (f['mincutoff'] === 1.0) f['mincutoff'] = 1.5;
+    if (f['beta'] === 0.007) f['beta'] = 0.1;
+  }
   const merged: Record<string, unknown> = {
     schemaVersion: 2,
     // BUG-03 Round 10: default model back to 'base' (Round 9's spawn-based
@@ -333,10 +410,7 @@ export function migrateSettings(input: unknown): SettingsV2 {
     modelDownloadedSmall: obj['modelDownloadedSmall'] ?? false,
     pausedByDefault: obj['pausedByDefault'] ?? false,
     clickSoundVolume: obj['clickSoundVolume'] ?? 0.3,
-    filter:
-      typeof v1Filter === 'object' && v1Filter !== null
-        ? v1Filter
-        : { mincutoff: 1.0, beta: 0.007, dcutoff: 1.0 },
+    filter: liftedFilter,
     pinchThreshold: obj['pinchThreshold'] ?? 0.05,
     panicHotkey: obj['panicHotkey'] ?? 'Escape',
     // backgroundMode existed in v1 — preserve the user's setting; v2 introduces

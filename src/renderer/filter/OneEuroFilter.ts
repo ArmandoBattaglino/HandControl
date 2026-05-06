@@ -20,8 +20,19 @@ export interface OneEuroParams {
   dcutoff: number;
 }
 
-/** Default parameters from research_d_oneeuro_fsm.md (TL;DR + Casiez tuning recipe). */
-export const DEFAULT_ONEEURO: OneEuroParams = { mincutoff: 1.0, beta: 0.007, dcutoff: 1.0 };
+/**
+ * Default parameters.
+ *
+ * cursor-smoothness-optimization AC-2: re-tuned from the original Casiez TL;DR
+ * defaults (1.0 / 0.007 / 1.0) to **1.5 / 0.1 / 1.0**. Rationale:
+ *   - higher `mincutoff` (1.5 Hz) lets small fingertip motions through faster,
+ *     reducing the "underwater feel" at low velocity;
+ *   - much higher `beta` (0.1) makes the filter aggressively chase fast
+ *     motions, effectively eliminating lag during flick traversals;
+ *   - `dcutoff` unchanged (Casiez recommends fixing it at 1.0).
+ * Per-user override is exposed via Settings → Avanzate (3 sliders).
+ */
+export const DEFAULT_ONEEURO: OneEuroParams = { mincutoff: 1.5, beta: 0.1, dcutoff: 1.0 };
 
 export class OneEuroFilter {
   private xPrev: number | null = null;

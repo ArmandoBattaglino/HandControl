@@ -102,10 +102,13 @@ describe('DEFAULT_CONSTRAINTS', () => {
     expect(DEFAULT_CONSTRAINTS.audio).toBe(false);
   });
 
-  it('targets 1280x720@30 ideal video', () => {
+  it('targets 1280x720@30 ideal video (60 fps is attempted in start() tier-1 then falls back)', () => {
     const v = DEFAULT_CONSTRAINTS.video as MediaTrackConstraints;
     expect((v.width as { ideal: number }).ideal).toBe(1280);
     expect((v.height as { ideal: number }).ideal).toBe(720);
+    // DEFAULT_CONSTRAINTS specifica 30 fps come safe baseline. La logica
+    // in start() prova prima 60 fps (HIGH_FPS_CONSTRAINTS) e ricade su 30
+    // fps se la webcam non lo supporta — vedi commento in CameraCapture.ts.
     expect((v.frameRate as { ideal: number }).ideal).toBe(30);
   });
 });

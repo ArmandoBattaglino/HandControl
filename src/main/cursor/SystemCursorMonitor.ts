@@ -87,6 +87,19 @@ export interface SystemCursorMonitorOpts {
    * to disable it and assert detection on the very first tick.
    */
   bootSettleMs?: number;
+  /**
+   * BUG-04 follow-up: pixel-delta in un singolo tick che bypassa
+   * settle/streak/debounce. Un movimento di mouse fisico molto deciso
+   * (≥ 200 px in 100 ms = ~2000 px/s) non può essere prodotto da
+   * HandControl (cursor coasting si ferma a 200 ms × velocity moderata) né
+   * da hand-resume burst (calibrato in pixel piccoli). Default 200 px.
+   *
+   * Senza questo override, finché HandControl emette MOVE_CURSOR a 30 fps
+   * il `lastHandMoveAt` si aggiorna ogni 33 ms, `inSettle=true` quasi
+   * sempre, e il mouse fisico non viene mai rilevato. Sintomo riportato
+   * dall'utente: "il movimento del mouse non viene più rilevato".
+   */
+  magnitudeOverridePx?: number;
 }
 
 /** Active control source — drives the asymmetric threshold selection in `tick`. */
@@ -144,6 +157,7 @@ export class SystemCursorMonitor extends EventEmitter {
   private readonly handThreshold: number;
   private readonly requiredStreak: number;
   private readonly bootSettleMs: number;
+  private readonly magnitudeOverride: number;
   private readonly debug: boolean;
 
   /**
@@ -171,6 +185,9 @@ export class SystemCursorMonitor extends EventEmitter {
     // resume burst rarely sustains.
     this.requiredStreak = Math.max(1, opts.requiredStreak ?? 8);
     this.bootSettleMs = Math.max(0, opts.bootSettleMs ?? 3000);
+    // BUG-04 follow-up: override per movimenti grandi. Default 200 px in
+    // un singolo tick → flip immediato a MOUSE.
+    this.magnitudeOverride = Math.max(50, opts.magnitudeOverridePx ?? 200);
     this.debug = process.env['HANDCONTROL_LOG_LEVEL'] === 'debug';
   }
 
@@ -379,6 +396,33 @@ export class SystemCursorMonitor extends EventEmitter {
         `inSettle=${inSettle} inDebounce=${inDebounce} ` +
         `sinceMove=${Math.floor(now - this.lastHandMoveAt)}ms`,
       );
+    }
+
+    // BUG-04 follow-up: magnitude override. Un movimento di mouse fisico
+    // molto deciso (delta >= magnitudeOverride in un tick) bypassa
+    // settle/streak/debounce e flippa subito a MOUSE. Necessario perché
+    // con il fix open_palm/thumbs_up emit cursor + cursor coasting,
+    // HandControl può tenere `lastHandMoveAt` recente quasi sempre,
+    // facendo `inSettle=true` perpetuo e impedendo il flip al mouse.
+    if (delta >= this.magnitudeOverride && !inDebounce) {
+      this.lastEmitAt = now;
+      this.suspicionStreak = 0;
+      if (this.debug) {
+        // eslint-disable-next-line no-console
+        console.warn(
+          `[bug01-monitor] EMIT mouse-detected (magnitude override) `
+          + `delta=${delta.toFixed(1)} >= ${this.magnitudeOverride} `
+          + `prev=(${prev.x},${prev.y}) cur=(${cur.x},${cur.y})`,
+        );
+      }
+      const payload: MouseDetectedPayload = {
+        xPx: cur.x,
+        yPx: cur.y,
+        deltaPx: delta,
+      };
+      this.emit('mouse-detected', payload);
+      this.lastSampledPos = cur;
+      return;
     }
 
     // BUG-01 streak detection: only suspicious ticks (above threshold AND

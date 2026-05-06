@@ -5,7 +5,7 @@
 //  - reset() truly clears state;
 //  - re-feeding after reset does NOT produce a "ghost sweep" toward the prior
 //    filtered position (PRD §11.4 acceptance #3);
-//  - default parameters exposed are exactly (mincutoff=1.0, beta=0.007, dcutoff=1.0).
+//  - default parameters exposed are the v0.2.0+ tuned values (1.5, 0.1, 1.0).
 
 import { describe, it, expect } from 'vitest';
 import { OneEuroFilter, DEFAULT_ONEEURO } from '../filter/OneEuroFilter';
@@ -20,9 +20,11 @@ function variance(values: number[]): number {
 }
 
 describe('DEFAULT_ONEEURO', () => {
-  it('has Casiez 2012 defaults locked at (1.0, 0.007, 1.0)', () => {
-    expect(DEFAULT_ONEEURO.mincutoff).toBe(1.0);
-    expect(DEFAULT_ONEEURO.beta).toBe(0.007);
+  it('has the v0.2.0+ re-tuned defaults (1.5, 0.1, 1.0)', () => {
+    // cursor-smoothness-optimization AC-2: re-tuned from Casiez TL;DR
+    // (1.0/0.007/1.0) to (1.5/0.1/1.0) for less "underwater" feel.
+    expect(DEFAULT_ONEEURO.mincutoff).toBe(1.5);
+    expect(DEFAULT_ONEEURO.beta).toBe(0.1);
     expect(DEFAULT_ONEEURO.dcutoff).toBe(1.0);
   });
 });

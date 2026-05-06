@@ -84,6 +84,102 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('IntentEmitter — cursor tracking', () => {
+  // Single-hand fallback: MediaPipe può etichettare come "Left" la mano fisica
+  // destra (webcam specchiata nativamente). Se è visibile UNA sola mano con
+  // label 'idle' e il PTT FSM è 'idle', la usiamo per il cursor.
+  it('falls back to LEFT hand for cursor when right is absent and left is idle', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 20; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const moves = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(moves).toBeGreaterThan(0);
+  });
+
+  // BUG-04 follow-up: open_palm e thumbs_up sono pose neutre — devono
+  // permettere al cursore di muoversi (in passato bloccavano).
+  it('emits moveCursor when right hand label is open_palm (cursor pose, not blocking)', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    // pauseGesture is OFF by default — bothOpen non triggera PAUSED.
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 20; i++) {
+      frames.push([hand('open_palm', 'Right', { x: 0.4 + i * 0.01, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const moves = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(moves).toBeGreaterThan(15); // most frames should emit
+  });
+
+  it('emits moveCursor when right hand label is thumbs_up (cursor pose, not blocking)', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 20; i++) {
+      frames.push([hand('thumbs_up', 'Right', { x: 0.4 + i * 0.01, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    const moves = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(moves).toBeGreaterThan(15);
+  });
+
+  it('cursor coasting: extrapolates moveCursor for ~200ms after hand goes absent', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    // Establish a moving cursor — landmark x sweeps from 0.5 to 0.3 over 10
+    // frames (so the recorded velocity is non-zero).
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 10; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.5 - i * 0.02, y: 0.5 })]);
+    }
+    // Then hand absent for 5 frames at 33ms = 165ms (within COAST_MAX_MS=200).
+    for (let i = 0; i < 5; i++) frames.push([]);
+    drive(e, frames, 1000, 33);
+    // Should have N + ~5 emits (the coasting kept the cursor moving during
+    // the 5 absent frames). Without coast, only 10 emits would happen.
+    const moves = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(moves).toBeGreaterThanOrEqual(13); // 10 normal + at least 3 coasted
+  });
+
+  it('does NOT use left fallback when its label is fist (PTT in progress)', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 10; i++) {
+      frames.push([hand('fist', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.moveCursor as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  // cursor-smoothness-optimization AC-1.4: no 30 Hz throttle anymore.
+  // 60 idle frames at any cadence → 60 moveCursor calls (1 per frame).
+  it('emits moveCursor on EVERY idle frame (no 30 Hz throttle, AC-1.4)', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    // Disable acceleration so the velocity gain doesn't move x outside [0,1]
+    // when we feed identical samples (zero velocity → gain == baseGain == 1).
+    e.setCursorAccel({ enabled: false, baseGain: 1, accelGain: 0, vMin: 0.05, vMax: 0.5 });
+    const N = 60;
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < N; i++) {
+      frames.push([hand('idle', 'Right', { x: 0.4, y: 0.4 })]);
+    }
+    // Drive at 60 fps (16.67 ms/frame) — under the legacy 33 ms throttle this
+    // would have produced ≤ 30 emits across 60 frames. Now we expect N.
+    drive(e, frames, 1000, 16.67);
+    const moves = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(moves).toBe(N);
+  });
+
   it('emits moveCursor with smoothed coords when right hand is idle', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
@@ -143,6 +239,65 @@ describe('IntentEmitter — cursor tracking', () => {
       expect(last[0]).toBeCloseTo(1 - xL, 4);
       expect(last[1]).toBeCloseTo(0.5, 5);
     }
+  });
+
+  // cursor-smoothness-optimization Phase 3 — sigmoid pointer acceleration.
+  describe('pointer acceleration', () => {
+    it('with enabled=false: x maps linearly (legacy mirror behavior)', () => {
+      const { api, calls } = makeApi();
+      const e = new IntentEmitter(api);
+      e.setCursorAccel({ enabled: false, baseGain: 1, accelGain: 1.5, vMin: 0.05, vMax: 0.5 });
+      const frames: ClassifiedHand[][] = [];
+      for (let i = 0; i < 20; i++) {
+        frames.push([hand('idle', 'Right', { x: 0.3, y: 0.5 })]);
+      }
+      drive(e, frames, 1000, 33);
+      const last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+      // No accel applied → mirror only: 1 - 0.3 = 0.7
+      expect(last[0]).toBeCloseTo(0.7, 4);
+    });
+
+    it('with enabled=true: stationary cursor stays at base mapping (zero velocity → gain=baseGain)', () => {
+      const { api, calls } = makeApi();
+      const e = new IntentEmitter(api);
+      e.setCursorAccel({ enabled: true, baseGain: 1.0, accelGain: 1.5, vMin: 0.05, vMax: 0.5 });
+      const frames: ClassifiedHand[][] = [];
+      // Identical samples → speed converges to 0 → smoothstep returns 0 →
+      // gain = baseGain = 1.0 → output equals input mirror.
+      for (let i = 0; i < 30; i++) {
+        frames.push([hand('idle', 'Right', { x: 0.3, y: 0.5 })]);
+      }
+      drive(e, frames, 1000, 33);
+      const last = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+      expect(last[0]).toBeCloseTo(0.7, 3);
+    });
+
+    it('with enabled=true: fast motion expands the cursor delta from center (gain > baseGain)', () => {
+      // Two emitters, identical input motion — one with accel ON, one OFF.
+      // The accel one should reach a more extreme x (further from 0.5 center
+      // after mirror) given enough velocity.
+      const off = new IntentEmitter(makeApi().api);
+      off.setCursorAccel({ enabled: false, baseGain: 1, accelGain: 1.5, vMin: 0.05, vMax: 0.5 });
+      const onApi = makeApi();
+      const on = new IntentEmitter(onApi.api);
+      on.setCursorAccel({ enabled: true, baseGain: 1.0, accelGain: 2.0, vMin: 0.05, vMax: 0.3 });
+      // Sweep landmark x from 0.5 → 0.1 over 10 frames at 33 ms (~12 u/s).
+      const frames: ClassifiedHand[][] = [];
+      for (let i = 0; i < 10; i++) {
+        const lx = 0.5 - i * 0.04;
+        frames.push([hand('idle', 'Right', { x: lx, y: 0.5 })]);
+      }
+      drive(off, frames, 1000, 33);
+      drive(on, frames, 1000, 33);
+      const lastOff = (off as unknown as { /* */ }) as IntentEmitter;
+      void lastOff;
+      const lastOn = (onApi.calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+      // Acceleration ON: distance from center 0.5 should be greater than the
+      // raw mirrored delta would yield. mirror(0.1)=0.9 → accel pushes further.
+      // Just assert that the X is clamped to 1 (max) given the accel gain
+      // pushes past 0.9 with gain ≈ 3.0 at peak velocity.
+      expect(lastOn[0]).toBeGreaterThan(0.9);
+    });
   });
 });
 
@@ -280,80 +435,38 @@ describe('IntentEmitter — drag', () => {
 // PTT dictation
 // ---------------------------------------------------------------------------
 
-// BUG-03 Round 8d: PTT model changed from "hold left fist" to
-// "double-fist toggle". Tests rewritten accordingly. The double-fist
-// sequence is: fist (≥40 ms) → release → fist again, all within 700 ms.
-describe('IntentEmitter — PTT dictation (double-fist toggle)', () => {
-  function pushDoubleFist(frames: ClassifiedHand[][], dt: number): void {
-    // First fist hold ~150 ms (5 frames @ 33 ms ≥ MIN_HOLD 100ms).
-    for (let i = 0; i < 5; i++) {
-      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
-    }
-    // Brief release ~100 ms (3 frames ≥ MIN_GAP 50ms).
-    for (let i = 0; i < 3; i++) {
-      frames.push([hand('idle', 'Left', { x: 0.2, y: 0.5 })]);
-    }
-    // Second fist hold ~150 ms.
-    for (let i = 0; i < 5; i++) {
-      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
-    }
-    // Second release — TOGGLE FIRES on this falling edge.
-    for (let i = 0; i < 2; i++) {
-      frames.push([hand('idle', 'Left', { x: 0.2, y: 0.5 })]);
-    }
-    void dt;
-  }
-
-  it('double-fist enters DICTATING; second double-fist exits', () => {
+// BUG-04 follow-up: PTT torna a press-and-hold (era double-fist toggle).
+// Comportamento: chiudi pugno → start (dopo MIN_HOLD), riapri → stop+transcribe.
+describe('IntentEmitter — PTT dictation (press-and-hold)', () => {
+  it('fist held >= MIN_HOLD enters DICTATING; release exits', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    pushDoubleFist(frames, 33);
-    // Hold mid-dictation (left hand absent — must NOT exit).
-    for (let i = 0; i < 30; i++) {
-      frames.push([]);
+    // Hold fist for ~330 ms (10 frames @ 33ms ≥ PTT_MIN_HOLD_MS=120).
+    for (let i = 0; i < 10; i++) {
+      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
     }
-    // Cooldown buffer between toggles (DOUBLE_FIST_TOGGLE_COOLDOWN_MS).
-    for (let i = 0; i < 25; i++) {
+    // Release.
+    for (let i = 0; i < 3; i++) {
       frames.push([hand('idle', 'Left', { x: 0.2, y: 0.5 })]);
     }
-    pushDoubleFist(frames, 33);
     drive(e, frames, 1000, 33);
     expect((calls.dictateStart as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
     expect((calls.dictateStop as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
   });
 
-  it.skip('BUG-03 Round 8f: long-hold left fist EXITS DICTATING (REMOVED Round 10)', () => {
-    const { api, calls } = makeApi();
-    const e = new IntentEmitter(api);
-    e.setDictationEnabled(true);
-    const dt = 33;
-    let t = 1000;
-    // Enter DICTATING with the standard double-fist sequence.
-    for (let i = 0; i < 5; i++) { e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t); t += dt; }
-    for (let i = 0; i < 3; i++) { e.process([hand('idle', 'Left', { x: 0.2, y: 0.5 })], t); t += dt; }
-    for (let i = 0; i < 5; i++) { e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t); t += dt; }
-    for (let i = 0; i < 2; i++) { e.process([hand('idle', 'Left', { x: 0.2, y: 0.5 })], t); t += dt; }
-    expect((calls.dictateStart as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
-    expect(e.getMode()).toBe('DICTATING');
-    // Now hold left fist continuously for > 1000 ms (~32 frames @ 33 ms).
-    for (let i = 0; i < 35; i++) {
-      e.process([hand('fist', 'Left', { x: 0.2, y: 0.5 })], t);
-      t += dt;
-    }
-    expect((calls.dictateStop as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
-    expect(e.getMode()).toBe('IDLE');
-  });
-
-  it('a single fist hold (no release-and-refist) does NOT enter DICTATING', () => {
+  it('a brief fist (< MIN_HOLD) does NOT enter DICTATING', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    // 30 frames (~1 s) of continuous fist — no double tap, no toggle.
-    for (let i = 0; i < 30; i++) {
+    // Only 2 frames @ 33ms = 66ms < PTT_MIN_HOLD_MS (120ms).
+    for (let i = 0; i < 2; i++) {
       frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
+    }
+    for (let i = 0; i < 5; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.2, y: 0.5 })]);
     }
     drive(e, frames, 1000, 33);
     expect((calls.dictateStart as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
@@ -364,16 +477,20 @@ describe('IntentEmitter — PTT dictation (double-fist toggle)', () => {
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    pushDoubleFist(frames, 33);
-    // Now in DICTATING: right pinch should NOT trigger click; right idle
-    // should NOT trigger moveCursor.
+    // Enter DICTATING via press-and-hold.
+    for (let i = 0; i < 10; i++) {
+      frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
+    }
+    // Continue holding (mantiene DICTATING). Right pinch + idle non emettono.
     for (let i = 0; i < 10; i++) {
       frames.push([
+        hand('fist', 'Left', { x: 0.2, y: 0.5 }),
         hand('pinch_thumb_index', 'Right', { x: 0.7, y: 0.5 }),
       ]);
     }
     for (let i = 0; i < 10; i++) {
       frames.push([
+        hand('fist', 'Left', { x: 0.2, y: 0.5 }),
         hand('idle', 'Right', { x: 0.7, y: 0.5 }),
       ]);
     }
@@ -388,11 +505,31 @@ describe('IntentEmitter — PTT dictation (double-fist toggle)', () => {
 // Pause / resume
 // ---------------------------------------------------------------------------
 
+describe('IntentEmitter — pause gesture default-off (BUG-04 follow-up)', () => {
+  it('does NOT emit pauseToggle when pauseGestureEnabled is false (default)', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    // Do NOT enable pause gesture — it should be opt-in.
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 80; i++) {
+      frames.push([
+        hand('open_palm', 'Right', { x: 0.6, y: 0.5 }),
+        hand('open_palm', 'Left',  { x: 0.4, y: 0.5 }),
+      ]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.pauseToggle as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+});
+
 describe('IntentEmitter — pause debounce (minimize-control-fix AC-1)', () => {
   it('AC-1.3 — both hands open for ≥1500ms → pauseToggle fires exactly once', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
+    // BUG-04 follow-up: pause gesture is opt-in (default off). Enable for this test.
+    e.setPauseGestureEnabled(true);
     // Continuous both-open frames @ 33ms over ~1650ms.
     const frames: ClassifiedHand[][] = [];
     for (let i = 0; i < 50; i++) {
@@ -450,10 +587,11 @@ describe('IntentEmitter — pause debounce (minimize-control-fix AC-1)', () => {
 });
 
 describe('IntentEmitter — pause/resume', () => {
-  it('pauseToggle on both-hands open held >1500ms; cursor suppressed while paused', () => {
+  it('pauseToggle on both-hands open held >1500ms; cursor suppressed AFTER paused', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
+    e.setPauseGestureEnabled(true);
     const frames: ClassifiedHand[][] = [];
     // 50 frames @ 33ms = 1650ms (>= PAUSE_GESTURE 1500ms)
     for (let i = 0; i < 50; i++) {
@@ -462,15 +600,22 @@ describe('IntentEmitter — pause/resume', () => {
         hand('open_palm', 'Left', { x: 0.4, y: 0.5 }),
       ]);
     }
-    // While still in PAUSED, send a right-hand idle (cursor track attempt)
-    for (let i = 0; i < 5; i++) {
-      frames.push([hand('idle', 'Right', { x: 0.7 + i * 0.01, y: 0.5 })]);
-    }
     drive(e, frames, 1000, 33);
     expect((calls.pauseToggle as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
-    // After pause: no cursor calls (we never released both-open before re-paused)
     expect(e.getMode()).toBe('PAUSED');
-    expect((calls.moveCursor as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+    // open_palm muove il cursore (bug-04 follow-up): durante i primi ~46
+    // frame pre-PAUSED il cursor si è mosso. Dopo PAUSED il process()
+    // ritorna early. Asseriamo: post-PAUSED, ulteriori frame con label
+    // "cursor pose" NON emettono moveCursor.
+    const movesBeforePause = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.length;
+    const framesAfter: ClassifiedHand[][] = [];
+    for (let i = 0; i < 5; i++) {
+      framesAfter.push([hand('idle', 'Right', { x: 0.7 + i * 0.01, y: 0.5 })]);
+    }
+    drive(e, framesAfter, 5000, 33);
+    expect(e.getMode()).toBe('PAUSED');
+    const movesAfterPause = (calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(movesAfterPause).toBe(movesBeforePause); // no new emits while PAUSED
   });
 });
 

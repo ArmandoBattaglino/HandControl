@@ -190,6 +190,21 @@ export async function bootstrap(): Promise<BootHandle> {
     emitter.setDictationEnabled(initialDictationEnabled);
   }
 
+  // cursor-smoothness-optimization Phase 3 — push initial pointer-accel cfg.
+  const initialCursorAccel = (settings as unknown as { cursorAccel?: unknown }).cursorAccel;
+  if (initialCursorAccel && typeof initialCursorAccel === 'object') {
+    emitter.setCursorAccel(initialCursorAccel as Parameters<typeof emitter.setCursorAccel>[0]);
+  }
+
+  // BUG-04 follow-up — gesto pausa è opt-in (default off). L'utente lo
+  // riattiva manualmente in Avanzate. Senza questo flag il gesto scattava
+  // accidentalmente con bothOpen tenuto 1500ms naturalmente.
+  const initialPauseEnabled = (settings as unknown as { pauseGestureEnabled?: unknown })
+    .pauseGestureEnabled;
+  if (typeof initialPauseEnabled === 'boolean') {
+    emitter.setPauseGestureEnabled(initialPauseEnabled);
+  }
+
   // ---- BindingDispatcher (TASK #v2.61, AREA v2-7) ------------------------
   // Renderer-side advisory dispatch for user-rebindable gesture → action
   // mappings. Runs ALONGSIDE IntentEmitter (not a replacement). Wired only
@@ -280,6 +295,15 @@ export async function bootstrap(): Promise<BootHandle> {
     overlay.start();
     const video = await camera.start();
     await tracker.init();
+    // cursor-smoothness-optimization AC-3.5: surface a toast when GPU
+    // delegate fell back to CPU so the user understands a possible FPS hit.
+    if (tracker.getActiveDelegate() === 'CPU') {
+      overlay.showToast({
+        level: 'warn',
+        message: 'GPU non disponibile per il tracking — fallback su CPU (FPS ridotto)',
+        durationMs: 5000,
+      });
+    }
     tracker.bindVideo(video);
 
     tracker.onFrame((result, tMs) => {
@@ -528,6 +552,17 @@ export async function bootstrap(): Promise<BootHandle> {
     if (typeof updatedDict === 'boolean') {
       emitter.setDictationEnabled(updatedDict);
     }
+    // cursor-smoothness-optimization Phase 3 — propagate cursorAccel.
+    const updatedAccel = (settings as unknown as { cursorAccel?: unknown }).cursorAccel;
+    if (updatedAccel && typeof updatedAccel === 'object') {
+      emitter.setCursorAccel(updatedAccel as Parameters<typeof emitter.setCursorAccel>[0]);
+    }
+    // BUG-04 follow-up — propagate pauseGestureEnabled toggle.
+    const updatedPause = (settings as unknown as { pauseGestureEnabled?: unknown })
+      .pauseGestureEnabled;
+    if (typeof updatedPause === 'boolean') {
+      emitter.setPauseGestureEnabled(updatedPause);
+    }
     // TASK #v2.65 — re-resolve active profile so a tray/UI profile switch
     // takes effect within ≤ 1 frame.
     if (dispatcher) {
@@ -587,6 +622,11 @@ export async function bootstrap(): Promise<BootHandle> {
               showToast: (toast: { level: 'info' | 'warn' | 'error'; message: string; durationMs?: number }) =>
                 overlay.showToast(toast),
             }),
+        // cursor-smoothness-optimization AC-3.4: live FPS in Advanced tab.
+        getFps: () => tracker.getFps(),
+        // BUG-04 zero-gap: tracking diagnostics in Advanced tab.
+        getDiagnostics: () => tracker.getDiagnostics(),
+        resetDiagnostics: () => tracker.resetDiagnostics(),
       })
         // BUGFIX (v0.2.0 smoke): surface getSettings() RPC failures as a
         // toast so the user gets feedback if F2 silently fails.
@@ -695,7 +735,7 @@ function makeFallbackSettings(): RendererSettings {
     backgroundMode: false,
     pausedByDefault: false,
     clickSoundVolume: 0.3,
-    filter: { mincutoff: 1.0, beta: 0.007, dcutoff: 1.0 },
+    filter: { mincutoff: 1.5, beta: 0.1, dcutoff: 1.0 },
     pinchThreshold: 0.05,
     panicHotkey: 'Escape',
     schemaVersion: 1,

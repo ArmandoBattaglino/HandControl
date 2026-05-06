@@ -21,19 +21,41 @@
 // Time model:
 //   - All hold tracking uses `tMs` passed by the caller (typically
 //     `performance.now()`); never frame counts (DEC-008).
-//   - Cursor moves are throttled to ~30 Hz so we don't flood the IPC pipe on
-//     90Hz/120Hz monitors. The OneEuro filters smooth raw landmark x,y in
-//     normalized [0,1] space.
+//   - Cursor moves are emitted on EVERY frame (cursor-smoothness-optimization
+//     AC-1). The previous 30 Hz throttle cap is removed: on a 60 fps webcam
+//     pipeline the user perceives it as "underwater feel". SetCursorPos costs
+//     <0.1 ms native, so flooding the IPC pipe at camera-fps is fine. Click,
+//     shortcut and drag-start cooldowns remain unchanged. The OneEuro filters
+//     smooth raw landmark x,y in normalized [0,1] space.
 
 import { OneEuroFilter, DEFAULT_ONEEURO } from '../filter/OneEuroFilter';
 import type { OneEuroParams } from '../filter/OneEuroFilter';
 import type { ClassifiedHand, GestureLabel, Point2 } from '../tracking/GestureClassifier';
 import type { FsmState } from '@shared/fsm';
 import { HOLD_THRESHOLDS_MS, COOLDOWNS_MS } from '@shared/fsm';
-import type { CalibrationData, PttSafetyConfig } from '@shared/settings-v2';
+import type { CalibrationData, CursorAccelConfig, PttSafetyConfig } from '@shared/settings-v2';
 import { DoublePinchReclaimDetector } from '../gestures/DoublePinchReclaimDetector';
 
 export type { OneEuroParams };
+
+// cursor-smoothness-optimization Phase 3 — sigmoid pointer acceleration.
+// Defaults mirror @shared/settings-v2 CursorAccelConfig defaults so a fresh
+// IntentEmitter (test harness, pre-bootstrap) has reasonable behavior.
+const DEFAULT_CURSOR_ACCEL: CursorAccelConfig = {
+  // Default OFF — vedi commento in shared/settings-v2.ts CursorAccelConfig.
+  enabled: false,
+  baseGain: 1.0,
+  accelGain: 1.5,
+  vMin: 0.05,
+  vMax: 0.5,
+};
+
+/** smoothstep — Hermite blend between edge0 and edge1. */
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  if (edge1 <= edge0) return x <= edge0 ? 0 : 1;
+  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
 
 // Default PTT safety config — keeps the emitter usable when AppRoot has not
 // yet wired settings (test harnesses, early-boot frames). Mirrors
@@ -111,28 +133,33 @@ const SHORTCUT_COOLDOWN_KEYS: Record<
   'ctrl+v': 'SHORTCUT_CTRL_V',
 };
 
-const CURSOR_THROTTLE_MS = 33; // ~30 Hz
 const SWIPE_WINDOW_MS = 300;
+
+// Cursor coasting (BUG-04 follow-up). Quando MediaPipe perde il tracking
+// per brevi finestre (motion blur, hand parzialmente fuori frame), invece
+// di congelare il cursore continuiamo a emettere `moveCursor` con
+// extrapolation lineare dall'ultima velocity, decadendo a zero, fino a
+// COAST_MAX_MS. Eviti la sensazione "il cursore si blocca" per gap < 200ms.
+const COAST_MAX_MS = 200;
+/** Decay per frame applicato alla velocity durante il coasting (multiplicativo). */
+const COAST_VELOCITY_DECAY = 0.9;
 const SWIPE_VELOCITY = 0.6; // normalized units / sec, dominant axis
 
-// BUG-03 Round 10 (2026-05-06): simplified PTT model per user request.
+// BUG-04 follow-up (2026-05-06): PTT model torna a press-and-hold semplice
+// per richiesta utente. Più naturale: chiudi pugno → start, mantieni →
+// continua, riapri → stop+transcribe. Il modello double-fist toggle era
+// più resistente ai falsi positivi ma poco preciso quando volevi una
+// sequenza rapida di dettature.
 //
-// ENTER DICTATING: doppio-fist sinistro (chiude-apre-chiude-apre).
-// EXIT DICTATING: SOLO doppio-pinch entrambe le mani.
-//   (rimossi fist-hold e open-palm-hold come exit gestures perché in
-//    dogfood scattavano accidentalmente — false-positive frequenti.)
+// FSM: 'idle' → fist rising → 'fist-down' (dictating active dopo MIN_HOLD)
+//      → fist falling → DICTATE_STOP → 'idle'.
 //
-// Soglie più generose per il double-fist d'entrata, perché in dogfood
-// l'utente teneva ogni fist 500-900ms e il vecchio window di 1000ms
-// scadeva troppo presto.
-/** Total wall-clock window from first fist rising-edge to second fist falling-edge. */
-const DOUBLE_FIST_WINDOW_MS = 2000;
-/** Minimum fist hold (ms) for each fist to count — filters MediaPipe flicker. */
-const DOUBLE_FIST_MIN_HOLD_MS = 60;
-/** Minimum gap (ms) between fist1 release and fist2 rising — too short = MediaPipe flicker. */
-const DOUBLE_FIST_MIN_GAP_MS = 30;
-/** After a successful toggle, ignore further fist edges for this long. */
-const DOUBLE_FIST_TOGGLE_COOLDOWN_MS = 1500;
+// Min hold filtra il flicker MediaPipe (un singolo frame "fist" spurio
+// non innesca dettatura).
+/** Minimum fist hold (ms) before DICTATE_START fires. Filters MediaPipe flicker. */
+const PTT_MIN_HOLD_MS = 120;
+/** Cooldown dopo DICTATE_STOP per evitare double-fire da bordi rumorosi. */
+const PTT_COOLDOWN_MS = 300;
 
 type HoldKey = GestureLabel | 'both_open' | 'left_fist';
 
@@ -161,6 +188,12 @@ export class IntentEmitter {
   private lastMoveAt = 0;
   /** BUG-01 regression debug — second-bucket of last sampled diagnostic log. */
   private lastDebugSampleSec = -1;
+  /** Consecutive frames where the RIGHT hand was absent. Used to log
+   *  tracking-loss/recovery events so we can diagnose "cursor freezes" reports. */
+  private rightAbsentStreak = 0;
+  /** Wall time at which the current right-hand absence streak started; used
+   *  by the recovery log to report the duration of the gap. */
+  private rightAbsentStreakStartMs = 0;
 
   /** Drag bookkeeping. */
   private dragActive = false;
@@ -181,6 +214,11 @@ export class IntentEmitter {
    */
   private leftPinchLastLabel: 'pinch_thumb_index' | 'pinch_thumb_middle' | null = null;
   private leftClickLastFireMs = 0;
+
+  /** Rate-limit diagnostic log per track-coast (1 line per second max). */
+  private lastCoastLogAt = 0;
+  /** Counter pubblico per dogfood: quante volte il coast ha mantenuto il cursore. */
+  private coastFrames = 0;
 
   /** Swipe sample ring for left-hand wrist (palm center) over SWIPE_WINDOW_MS. */
   private leftSwipeSamples: SwipeSample[] = [];
@@ -207,6 +245,26 @@ export class IntentEmitter {
   /** TASK #v2.19 — current calibration; null falls back to mirror-only behavior. */
   private calibration: CalibrationData | null = null;
 
+  // cursor-smoothness-optimization Phase 3 — pointer acceleration state.
+  /** Active acceleration config; AppRoot pushes updates via setCursorAccel. */
+  private cursorAccel: CursorAccelConfig = { ...DEFAULT_CURSOR_ACCEL };
+  /** Last filtered (pre-accel) cursor sample for velocity tracking. */
+  private lastAccelSample: { x: number; y: number; tMs: number } | null = null;
+  /** EMA-smoothed cursor speed magnitude (u/s). */
+  private accelSpeedEma = 0;
+
+  // BUG-04 cursor coasting — extrapolate cursor when MediaPipe momentarily
+  // loses tracking (motion blur). State updated on every successful emit.
+  private coast: {
+    x: number;            // last emitted screen-space x (post-mirror, [0,1])
+    y: number;
+    vx: number;           // velocity in screen-space units/sec
+    vy: number;
+    tMs: number;
+  } | null = null;
+  /** Wall time of the most recent successful emit (cursorHand visible). */
+  private lastCursorEmitTMs = 0;
+
   // ---- Blocco 3 — PTT safety nets ---------------------------------------
   /** Active PTT safety config; AppRoot pushes settings updates via setPttSafety. */
   private pttSafety: PttSafetyConfig = { ...DEFAULT_PTT_SAFETY };
@@ -221,28 +279,18 @@ export class IntentEmitter {
   /** Set true after the FIRST blocked fist hold so we toast once per session. */
   private dictationDisabledToastShown = false;
 
-  // ---- BUG-03 Round 8e: double-fist toggle for PTT --------------------------
-  // The toggle fires on the SECOND fist FALLING edge (so the user has fully
-  // released both fists), not on the second rising edge. This gives a
-  // cleaner "two distinct closures" signal that's much harder to trigger
-  // by accident from MediaPipe label flicker. Sequence:
-  //   1. fist1-rising  (first fist closed)
-  //   2. fist1-falling (first fist released — must have been held ≥ MIN_HOLD)
-  //   3. fist2-rising  (second fist closed — must come after MIN_GAP)
-  //   4. fist2-falling (second fist released → TOGGLE FIRED)
-  // The whole sequence must complete within DOUBLE_FIST_WINDOW_MS.
-  /** Phase of the FSM. Resets to 'idle' on timeout/cooldown. */
-  private fistPhase: 'idle' | 'fist1-down' | 'fist1-up' | 'fist2-down' = 'idle';
-  /** Timestamp of fist1 rising-edge (start of the sequence window). */
+  // ---- BUG-04 follow-up: press-and-hold PTT FSM ----------------------------
+  /** PTT FSM phase. 'idle' = no fist; 'fist-down' = fist held, possibly DICTATING. */
+  private fistPhase: 'idle' | 'fist-down' = 'idle';
+  /** Wall time at which the fist rising-edge was observed. Null when phase=idle. */
   private firstFistAt: number | null = null;
-  /** Timestamp of fist1 falling-edge. Used for MIN_GAP check. */
-  private firstFistReleasedAt: number | null = null;
-  /** Timestamp of fist2 rising-edge — used for MIN_HOLD check on fist2. */
-  private secondFistAt: number | null = null;
-  /** Was the left hand at `fist` last frame? Used to detect rising edges. */
+  /** Was the left hand at `fist` last frame? Used to detect rising/falling edges. */
   private leftFistLastFrame = false;
-  /** Cooldown after a successful toggle so a still-held continuation doesn't re-toggle. */
-  private dictateToggleCooldownUntil = 0;
+  /** Cooldown until this wall time — used after a stop edge to debounce. */
+  private dictateCooldownUntil = 0;
+  /** True when DICTATE_START has been emitted for the current fist hold.
+   *  Prevents re-firing on every frame while the fist is still down. */
+  private dictateStartedForCurrentHold = false;
   /** Wall time at which the current DICTATING session started; null when idle.
    *  Reset on every fist-release transition AND on any safety-net STOP. */
   private pttStartedAt: number | null = null;
@@ -292,6 +340,23 @@ export class IntentEmitter {
   getPttSafety(): PttSafetyConfig { return { ...this.pttSafety }; }
 
   /**
+   * Master switch per il gesto pausa (entrambe le mani aperte ≥ 1500ms).
+   * Default off — in dogfood scattava troppo facilmente. Configurabile via
+   * Settings → Avanzate.
+   */
+  private pauseGestureEnabled = false;
+  setPauseGestureEnabled(enabled: boolean): void {
+    if (this.pauseGestureEnabled === enabled) return;
+    this.pauseGestureEnabled = enabled;
+    if (!enabled) {
+      // Reset streak to avoid a residual tick triggering pause after disable.
+      this.pauseStreakStart = null;
+      delete this.holdStart.both_open;
+    }
+  }
+  getPauseGestureEnabled(): boolean { return this.pauseGestureEnabled; }
+
+  /**
    * BUG-03 round 7: enable/disable the PTT path entirely. AppRoot calls
    * this on boot and on every `settings:updated` event. When false, no
    * DICTATE_START is emitted regardless of the left fist gesture, and the
@@ -325,6 +390,23 @@ export class IntentEmitter {
     return this.calibration;
   }
 
+  /**
+   * cursor-smoothness-optimization Phase 3 — push the user's acceleration
+   * config from AppRoot. Defensive copy so later settings mutations don't
+   * leak in. Set `enabled: false` for purely linear cursor mapping.
+   */
+  setCursorAccel(cfg: CursorAccelConfig): void {
+    this.cursorAccel = {
+      enabled: cfg.enabled,
+      baseGain: cfg.baseGain,
+      accelGain: cfg.accelGain,
+      vMin: cfg.vMin,
+      vMax: cfg.vMax,
+    };
+  }
+
+  getCursorAccel(): CursorAccelConfig { return { ...this.cursorAccel }; }
+
   // -------------------------------------------------------------------------
   // Public API
   // -------------------------------------------------------------------------
@@ -336,6 +418,12 @@ export class IntentEmitter {
     if (mode !== 'CURSOR' && mode !== 'CLICKING' && mode !== 'DRAGGING') {
       this.xFilter.reset();
       this.yFilter.reset();
+      // Phase 3: clear velocity tracker so a re-entry doesn't measure speed
+      // across the gap (would yield a huge spurious gain).
+      this.lastAccelSample = null;
+      this.accelSpeedEma = 0;
+      // BUG-04: clear coast so the cursor doesn't leak post-mode-change.
+      this.coast = null;
     }
   }
 
@@ -357,6 +445,11 @@ export class IntentEmitter {
     this.reclaimDetector.reset();
     this.xFilter.reset();
     this.yFilter.reset();
+    this.lastAccelSample = null;
+    this.accelSpeedEma = 0;
+    this.coast = null;
+    this.lastCursorEmitTMs = 0;
+    this.coastFrames = 0;
   }
 
   /**
@@ -387,6 +480,30 @@ export class IntentEmitter {
         `left=${left ? left.label : 'absent'} ` +
         `fistPhase=${this.fistPhase}`,
       );
+    }
+
+    // Tracking-loss diagnostic: log the rising edge of "right absent" streaks
+    // ≥ 5 frames (~166 ms at 30 fps) and the recovery edge with the gap length.
+    // This helps the user understand when MediaPipe loses the hand vs. when
+    // the cursor genuinely should be still.
+    const dbg = typeof window !== 'undefined'
+      && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false;
+    if (!right) {
+      if (this.rightAbsentStreak === 0) this.rightAbsentStreakStartMs = tMs;
+      this.rightAbsentStreak++;
+      if (dbg && this.rightAbsentStreak === 5) {
+        // eslint-disable-next-line no-console
+        console.warn('[track-loss] right hand absent ≥5 frames — cursor will freeze');
+      }
+    } else if (this.rightAbsentStreak > 0) {
+      if (dbg && this.rightAbsentStreak >= 5) {
+        // eslint-disable-next-line no-console
+        console.info(
+          `[track-recovery] right hand returned after ${this.rightAbsentStreak} frames `
+          + `(${(tMs - this.rightAbsentStreakStartMs) | 0} ms)`,
+        );
+      }
+      this.rightAbsentStreak = 0;
     }
 
     // -----------------------------------------------------------------------
@@ -501,8 +618,58 @@ export class IntentEmitter {
     // -----------------------------------------------------------------------
     // 3. Cursor / click / drag — right hand
     // -----------------------------------------------------------------------
-    if (right) {
-      this.handleRightHand(right, tMs);
+    // Fallback "single-hand cursor": MediaPipe può etichettare come "Left"
+    // la mano fisica destra quando la webcam è specchiata nativamente (alcuni
+    // driver Windows OEM), oppure l'utente sta legittimamente usando la
+    // sinistra. Se è visibile UNA SOLA mano con label 'idle' E il PTT FSM
+    // non è in mezzo a una sequenza double-fist, la usiamo per il cursor.
+    // Tutte le gesture left-specific (pinch click, double-fist PTT, swipe)
+    // restano gestite dai loro path dedicati, indipendenti da questo
+    // fallback.
+    // Single-hand fallback: se solo la sinistra è visibile e ha una posa
+    // "neutra" (idle / open_palm / thumbs_up), la usiamo per il cursor.
+    // Esclusi `fist` (PTT in corso) e `pinch_thumb_*` (left-click). La
+    // condizione fistPhase === 'idle' garantisce che non siamo in mezzo a
+    // una sequenza double-fist anche se il label corrente non è fist.
+    const leftIsCursorPose = !!(left
+      && this.fistPhase === 'idle'
+      && (left.label === 'idle' || left.label === 'open_palm' || left.label === 'thumbs_up'));
+    const cursorHand: ClassifiedHand | undefined = right
+      ?? (leftIsCursorPose ? left : undefined);
+    if (cursorHand) {
+      this.handleRightHand(cursorHand, tMs);
+    } else if (
+      this.coast !== null
+      && (tMs - this.lastCursorEmitTMs) <= COAST_MAX_MS
+      && (tMs - this.lastCursorEmitTMs) > 0
+    ) {
+      // Mode is guaranteed CURSOR/CLICKING/DRAGGING/IDLE here (DICTATING +
+      // PAUSED return early earlier in process()).
+      // BUG-04 cursor coasting: extrapolate from last velocity for short
+      // tracking gaps (motion blur, brief out-of-frame). Decays toward 0,
+      // capped at COAST_MAX_MS so the cursor doesn't drift indefinitely.
+      const dt = (tMs - this.coast.tMs) / 1000;
+      const decay = Math.pow(COAST_VELOCITY_DECAY, Math.max(1, dt * 60));
+      this.coast.vx *= decay;
+      this.coast.vy *= decay;
+      this.coast.x = clamp01(this.coast.x + this.coast.vx * dt);
+      this.coast.y = clamp01(this.coast.y + this.coast.vy * dt);
+      this.coast.tMs = tMs;
+      this.api.moveCursor(this.coast.x, this.coast.y).catch(noop);
+      // NB: deliberately NOT calling recordCursorEmit here — that would feed
+      // the coasted positions back into the velocity estimator and produce
+      // self-amplifying drift.
+      this.lastCursorEmitTMs = tMs;
+      this.coastFrames++;
+      if (typeof window !== 'undefined'
+          && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false
+          && tMs - this.lastCoastLogAt > 1000) {
+        this.lastCoastLogAt = tMs;
+        // eslint-disable-next-line no-console
+        console.info(
+          `[track-coast] active dt=${(dt * 1000) | 0}ms total=${this.coastFrames}`,
+        );
+      }
     } else {
       // No right hand: cancel drag if needed and clear pinch hold.
       this.cancelPinchHold();
@@ -560,6 +727,16 @@ export class IntentEmitter {
   // -------------------------------------------------------------------------
 
   private handlePauseHold(bothOpen: boolean, tMs: number): void {
+    // Master switch: gesto pausa disabilitato per default (default false in
+    // settings-v2). Quando off, il gesto bothOpen non emette mai pauseToggle.
+    if (!this.pauseGestureEnabled) {
+      // Reset eventuale streak partita prima del disable. (No-op normale.)
+      if (this.pauseStreakStart !== null) {
+        this.pauseStreakStart = null;
+        delete this.holdStart.both_open;
+      }
+      return;
+    }
     if (bothOpen) {
       // Frame-streak debounce (AC-1.2): start streak on first contiguous
       // both-open frame; emit pauseToggle once the streak has accumulated
@@ -595,112 +772,68 @@ export class IntentEmitter {
   // -------------------------------------------------------------------------
 
   /**
-   * BUG-03 Round 8d: PTT is now a TOGGLE driven by a left-hand DOUBLE-FIST.
-   * The hold-to-talk model produced too many false positives (a 600 ms
-   * fist hold still triggered when the user paused with curled fingers).
-   * Toggle semantics + a deliberate two-tap make accidental entries very
-   * unlikely, and the symmetric exit (same gesture) means there's no
-   * separate "release" gesture to remember.
+   * BUG-04 follow-up — PTT press-and-hold.
    *
-   * State machine for the double-fist sequence:
-   *   idle
-   *     → fist1-rising (left hand sees `fist` for ≥ DOUBLE_FIST_MIN_HOLD_MS)
-   *     → fist1-released (left hand no longer at `fist`, before window expires)
-   *     → fist2-rising (left hand sees `fist` again within DOUBLE_FIST_WINDOW_MS)
-   *     → TOGGLE FIRED, cooldown DOUBLE_FIST_TOGGLE_COOLDOWN_MS, back to idle.
+   * Comportamento:
+   *   - fist rising → fistPhase='fist-down', firstFistAt=tMs
+   *   - mentre fist tenuto >= PTT_MIN_HOLD_MS, NOT already DICTATING, NOT in
+   *     cooldown → emit DICTATE_START, mode=DICTATING
+   *   - fist falling → se mode=DICTATING, emit DICTATE_STOP, mode=IDLE,
+   *     cooldown PTT_COOLDOWN_MS. Reset phase=idle.
    *
-   * If at any point `tMs - firstFistAt > DOUBLE_FIST_WINDOW_MS` the sequence
-   * resets to idle.
+   * Min hold filtra MediaPipe flicker; cooldown previene riattivazione
+   * istantanea su bordi rumorosi.
    */
   private handlePttHold(leftFist: boolean, tMs: number): void {
     const debug = (typeof window !== 'undefined' && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false);
-
-    // Cooldown after a successful toggle.
-    if (tMs < this.dictateToggleCooldownUntil) {
-      this.leftFistLastFrame = leftFist;
-      return;
-    }
 
     const fistRising = leftFist && !this.leftFistLastFrame;
     const fistFalling = !leftFist && this.leftFistLastFrame;
     this.leftFistLastFrame = leftFist;
 
-    // Window expiry — reset stale state.
-    if (this.firstFistAt !== null && tMs - this.firstFistAt > DOUBLE_FIST_WINDOW_MS) {
-      if (debug) {
-        // eslint-disable-next-line no-console
-        console.info(`[bug03-ptt] window expired — reset (phase was ${this.fistPhase})`);
-      }
-      this.fistPhase = 'idle';
-      this.firstFistAt = null;
-      this.firstFistReleasedAt = null;
-      this.secondFistAt = null;
-    }
-
     if (fistRising) {
-      if (this.fistPhase === 'idle') {
-        this.fistPhase = 'fist1-down';
+      if (this.fistPhase === 'idle' && tMs >= this.dictateCooldownUntil) {
+        this.fistPhase = 'fist-down';
         this.firstFistAt = tMs;
-        if (debug) console.info(`[bug03-ptt] fist1-down at t=${tMs | 0}`);
-      } else if (this.fistPhase === 'fist1-up'
-                 && this.firstFistReleasedAt !== null
-                 && tMs - this.firstFistReleasedAt >= DOUBLE_FIST_MIN_GAP_MS) {
-        this.fistPhase = 'fist2-down';
-        this.secondFistAt = tMs;
-        if (debug) console.info(`[bug03-ptt] fist2-down at t=${tMs | 0}`);
-      } else if (debug) {
-        console.info(`[bug03-ptt] rising ignored (phase=${this.fistPhase})`);
+        this.dictateStartedForCurrentHold = false;
+        if (debug) console.info(`[bug03-ptt] fist-down at t=${tMs | 0}`);
       }
     } else if (fistFalling) {
-      if (this.fistPhase === 'fist1-down'
-          && this.firstFistAt !== null
-          && tMs - this.firstFistAt >= DOUBLE_FIST_MIN_HOLD_MS) {
-        this.fistPhase = 'fist1-up';
-        this.firstFistReleasedAt = tMs;
-        if (debug) {
-          console.info(`[bug03-ptt] fist1-up after ${tMs - this.firstFistAt | 0}ms hold`);
-        }
-      } else if (this.fistPhase === 'fist1-down') {
-        // Too short — not a real fist closure, reset.
-        if (debug) console.info(`[bug03-ptt] fist1 too short, reset`);
+      if (this.fistPhase === 'fist-down') {
+        const heldMs = this.firstFistAt !== null ? tMs - this.firstFistAt : 0;
         this.fistPhase = 'idle';
         this.firstFistAt = null;
-      } else if (this.fistPhase === 'fist2-down'
-                 && this.secondFistAt !== null
-                 && tMs - this.secondFistAt >= DOUBLE_FIST_MIN_HOLD_MS) {
-        // SECOND fist released after sufficient hold — TOGGLE FIRED.
-        if (debug) {
-          console.warn(
-            `[bug03-ptt] TOGGLE FIRED — full sequence ${tMs - (this.firstFistAt ?? tMs) | 0}ms`,
-          );
+        if (this.dictateStartedForCurrentHold && this.mode === 'DICTATING') {
+          if (debug) {
+            console.warn(`[bug03-ptt] fist released after ${heldMs | 0}ms — DICTATE_STOP`);
+          }
+          this.dictateCooldownUntil = tMs + PTT_COOLDOWN_MS;
+          this.dictateStartedForCurrentHold = false;
+          this.forceDictateStop(null); // null = natural release, niente toast
+        } else if (debug) {
+          console.info(`[bug03-ptt] fist released too short (${heldMs | 0}ms < ${PTT_MIN_HOLD_MS}ms) — no DICTATE`);
         }
-        this.fistPhase = 'idle';
-        this.firstFistAt = null;
-        this.firstFistReleasedAt = null;
-        this.secondFistAt = null;
-        this.dictateToggleCooldownUntil = tMs + DOUBLE_FIST_TOGGLE_COOLDOWN_MS;
-        this.fireDictateToggle(tMs);
-      } else if (this.fistPhase === 'fist2-down') {
-        // Second fist was too short — go back to fist1-up so a re-press
-        // of fist2 can still complete the sequence.
-        if (debug) console.info(`[bug03-ptt] fist2 too short, retry`);
-        this.fistPhase = 'fist1-up';
-        this.secondFistAt = null;
       }
+    }
+
+    // Held fist: if we've passed MIN_HOLD and haven't already started, fire DICTATE_START.
+    if (this.fistPhase === 'fist-down'
+        && !this.dictateStartedForCurrentHold
+        && this.firstFistAt !== null
+        && tMs - this.firstFistAt >= PTT_MIN_HOLD_MS) {
+      this.dictateStartedForCurrentHold = true;
+      this.fireDictateStart(tMs);
     }
   }
 
   /**
-   * Toggle DICTATING ↔ idle. Called from handlePttHold when the
-   * double-fist sequence completes.
+   * Fire DICTATE_START on a press-and-hold rising-edge confirmation. Gates:
+   *   - dictation master switch (settings)
+   *   - DICTATE cooldown (FSM hard floor)
+   *   - we're not already DICTATING
    */
-  private fireDictateToggle(tMs: number): void {
-    if (this.mode === 'DICTATING') {
-      // Toggle OFF — explicit toast so the user knows the dictation ended.
-      this.forceDictateStop('Dettatura disattivata');
-      return;
-    }
-    // Master switch (BUG-03 round 7) — surface a one-time toast if disabled.
+  private fireDictateStart(tMs: number): void {
+    if (this.mode === 'DICTATING') return; // already active
     if (!this.dictationEnabled) {
       if (!this.dictationDisabledToastShown) {
         this.dictationDisabledToastShown = true;
@@ -711,9 +844,7 @@ export class IntentEmitter {
               message: 'Dettatura disattivata — attivala da Impostazioni (F2 → Vocale)',
               durationMs: 4000,
             });
-          } catch {
-            // Toast surface failure must not affect the rest of the frame pipeline.
-          }
+          } catch { /* noop */ }
         }
       }
       return;
@@ -733,20 +864,17 @@ export class IntentEmitter {
     if (typeof window !== 'undefined'
         && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
       // eslint-disable-next-line no-console
-      console.warn(`[bug03-toggle] →dictateStart emitted, mode=DICTATING`);
+      console.warn(`[bug03-toggle] →dictateStart emitted (press-hold), mode=DICTATING`);
     }
     this.api.dictateStart().catch(noop);
-    // Toggle ON — explicit toast so the user knows dictation is active.
     if (typeof this.api.showToast === 'function') {
       try {
         this.api.showToast({
           level: 'info',
-          message: 'Dettatura attivata — doppio pugno per uscire',
+          message: 'Dettatura attiva — riapri il pugno per fermare',
           durationMs: 2500,
         });
-      } catch {
-        // Toast surface failure must not break the FSM.
-      }
+      } catch { /* noop */ }
     }
   }
 
@@ -832,28 +960,31 @@ export class IntentEmitter {
         this.dragLastY = y;
         // MIRROR + CALIBRATION (DEC-021, TASK #v2.19): invert X (mirror) and
         // remap (x, y) through `calibration.activeRect` to full-screen [0,1].
-        const m = this.mapToScreen(x, y);
+        const a = this.applyAccel(x, y, tMs);
+        const m = this.mapToScreen(a.x, a.y);
         this.api.dragStart(m.x, m.y).catch(noop);
         // While dragging, follow cursor (throttled).
       }
 
       if (this.dragActive) {
-        if (tMs - this.lastMoveAt >= CURSOR_THROTTLE_MS) {
-          this.lastMoveAt = tMs;
-          this.dragLastX = x;
-          this.dragLastY = y;
-          const m = this.mapToScreen(x, y);
-          this.api.moveCursor(m.x, m.y).catch(noop);
-        }
+        // AC-1: emit every frame (no 30 Hz cap). lastMoveAt retained for legacy
+        // observers / tests; not used as a gate anymore.
+        this.lastMoveAt = tMs;
+        this.dragLastX = x;
+        this.dragLastY = y;
+        const a = this.applyAccel(x, y, tMs);
+        const m = this.mapToScreen(a.x, a.y);
+        this.api.moveCursor(m.x, m.y).catch(noop);
+        this.recordCursorEmit(m.x, m.y, tMs);
       } else {
         // Pre-click pinch: stay in CURSOR mode visually; cursor still tracks
         // (lets the user hover-then-click). Do NOT emit click yet.
         this.mode = 'CLICKING';
-        if (tMs - this.lastMoveAt >= CURSOR_THROTTLE_MS) {
-          this.lastMoveAt = tMs;
-          const m = this.mapToScreen(x, y);
-          this.api.moveCursor(m.x, m.y).catch(noop);
-        }
+        this.lastMoveAt = tMs;
+        const a = this.applyAccel(x, y, tMs);
+        const m = this.mapToScreen(a.x, a.y);
+        this.api.moveCursor(m.x, m.y).catch(noop);
+        this.recordCursorEmit(m.x, m.y, tMs);
       }
     } else {
       // Pinch released
@@ -867,7 +998,8 @@ export class IntentEmitter {
           this.dragLastX = x;
           this.dragLastY = y;
           this.mode = 'CURSOR';
-          const m = this.mapToScreen(x, y);
+          const a = this.applyAccel(x, y, tMs);
+          const m = this.mapToScreen(a.x, a.y);
           this.api.dragEnd(m.x, m.y).catch(noop);
         } else if (held >= HOLD_THRESHOLDS_MS.CLICK_PINCH
                    && held < HOLD_THRESHOLDS_MS.DRAG_TRIGGER) {
@@ -884,17 +1016,25 @@ export class IntentEmitter {
       } else {
         // Pure cursor tracking — only when label is 'idle' (not open_palm,
         // scissors_close, etc., which are reserved for shortcuts/pulses).
-        if (right.label === 'idle') {
+        // Cursor tracking si attiva su tutte le pose "neutre" della mano:
+        // idle (default), open_palm (mano aperta), thumbs_up (pollice su).
+        // Esclusi: pinch_thumb_* (gestiti dal ramo pinch sopra), fist
+        // (left-hand PTT), scissors_close + palm_flick_down (pulse actions).
+        // Senza questa lista il cursore congelava ogni volta che MediaPipe
+        // classificava la mano come open_palm/thumbs_up — pose che il
+        // classifier rileva facilmente quando l'utente tiene la mano
+        // distesa per muovere il cursore.
+        if (
+          right.label === 'idle'
+          || right.label === 'open_palm'
+          || right.label === 'thumbs_up'
+        ) {
           if (this.mode !== 'DRAGGING') this.mode = 'CURSOR';
-          if (tMs - this.lastMoveAt >= CURSOR_THROTTLE_MS) {
-            this.lastMoveAt = tMs;
-            // MIRROR (DEC-021) + CALIBRATION (TASK #v2.19): map raw landmark
-            // through `calibration.activeRect` to full-screen [0,1] and mirror
-            // X. Mirroring/remap happens AFTER OneEuroFilter so smoothing
-            // remains correct in raw landmark space.
-            const m = this.mapToScreen(x, y);
-            this.api.moveCursor(m.x, m.y).catch(noop);
-          }
+          this.lastMoveAt = tMs;
+          const a = this.applyAccel(x, y, tMs);
+          const m = this.mapToScreen(a.x, a.y);
+          this.api.moveCursor(m.x, m.y).catch(noop);
+          this.recordCursorEmit(m.x, m.y, tMs);
         }
       }
     }
@@ -1032,6 +1172,66 @@ export class IntentEmitter {
     const last = this.cooldown[key];
     if (last === undefined) return true;
     return tMs - last >= cooldownMs;
+  }
+
+  /**
+   * BUG-04 — registra l'ultima posizione cursor emessa con velocity per
+   * permettere il coasting quando il tracking si interrompe brevemente.
+   * Va chiamato ogni volta che si chiama `api.moveCursor(x, y)`.
+   */
+  private recordCursorEmit(x: number, y: number, tMs: number): void {
+    if (this.coast !== null) {
+      const dt = Math.max(0.001, (tMs - this.coast.tMs) / 1000);
+      const vx = (x - this.coast.x) / dt;
+      const vy = (y - this.coast.y) / dt;
+      // EMA velocity to suppress jitter spikes — emphasis on recent samples.
+      this.coast.vx = 0.6 * vx + 0.4 * this.coast.vx;
+      this.coast.vy = 0.6 * vy + 0.4 * this.coast.vy;
+      this.coast.x = x;
+      this.coast.y = y;
+      this.coast.tMs = tMs;
+    } else {
+      this.coast = { x, y, vx: 0, vy: 0, tMs };
+    }
+    this.lastCursorEmitTMs = tMs;
+  }
+
+  /**
+   * cursor-smoothness-optimization Phase 3 — apply velocity-dependent gain.
+   *
+   * Computes instantaneous speed from filtered (x,y) samples, smooths it with
+   * a fast EMA, then `gain = baseGain + accelGain * smoothstep(vMin, vMax, |v|)`.
+   * The gain is applied as an expansion around the screen center (0.5, 0.5)
+   * — i.e. small motions near the rest position stay near rest, big motions
+   * reach the edges faster. Output is clamped to [0,1].
+   *
+   * This must run AFTER OneEuroFilter (so jitter doesn't drive spurious accel)
+   * and BEFORE the X-mirror + activeRect remap (so the mapping math doesn't
+   * change). When `cursorAccel.enabled === false`, returns (x, y) unchanged
+   * — pure linear behavior.
+   */
+  private applyAccel(x: number, y: number, tMs: number): { x: number; y: number } {
+    const cfg = this.cursorAccel;
+    if (!cfg.enabled) {
+      this.lastAccelSample = null;
+      this.accelSpeedEma = 0;
+      return { x, y };
+    }
+    let speed = 0;
+    if (this.lastAccelSample !== null) {
+      const dt = Math.max(1e-3, (tMs - this.lastAccelSample.tMs) / 1000);
+      const dx = x - this.lastAccelSample.x;
+      const dy = y - this.lastAccelSample.y;
+      speed = Math.sqrt(dx * dx + dy * dy) / dt;
+    }
+    this.lastAccelSample = { x, y, tMs };
+    // Fast EMA so a single noisy frame doesn't trigger overshoot, but the
+    // user feels responsive (alpha=0.5 → ~50 ms time constant at 60 fps).
+    this.accelSpeedEma = 0.5 * speed + 0.5 * this.accelSpeedEma;
+    const gain = cfg.baseGain + cfg.accelGain * smoothstep(cfg.vMin, cfg.vMax, this.accelSpeedEma);
+    const ax = clamp01(0.5 + (x - 0.5) * gain);
+    const ay = clamp01(0.5 + (y - 0.5) * gain);
+    return { x: ax, y: ay };
   }
 
   /**

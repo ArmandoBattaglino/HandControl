@@ -38,3 +38,23 @@
 - Sub-frame cursor interpolation at 60 Hz between 30 FPS samples is feasible but ADDS latency unless using velocity-based extrapolation (predict-ahead, not lerp-behind).
 
 **Output:** Returned directly as final assistant message (no .md report per agent rules).
+
+## 2026-05-06 — Research: MediaPipe HandLandmarker tracking dropouts (HandControl)
+
+**Task:** Identify root causes of multi-second `landmarks=[]` gaps in real-time webcam hand tracking on Windows 11 Electron.
+
+**Status:** COMPLETED
+
+**Top findings (high-confidence, primary sources):**
+1. **Timestamp monotonicity is a HARD requirement, and violation is unrecoverable** without reconstructing the detector. GH issue #5743 (segmentForVideo, same graph engine) confirms: once a timestamp goes <= previous, the graph throws `INVALID_ARGUMENT` on every subsequent call with the SAME stale expected timestamp. The reporter shipped the workaround: `try/catch + recreate detector`. There is no `reset()` API. Implication for HandControl: a single mis-ordered or duplicated timestamp from `performance.now()` (which CAN be the same value across two `setInterval(33ms)` ticks under load) silently freezes the detector. This matches the observed "hundreds of consecutive empty frames" symptom.
+2. **`detect()/detectForVideo()` are SYNCHRONOUS and BLOCK the renderer thread** (GH #4608, official docs). With `setInterval(33ms)` and inference cost spiking to >33 ms (6 fps observation), Chromium will queue a second tick on top of an in-flight inference. The second call posts a NEW timestamp before the first returns; if the first call mutates internal stream state, the second can land with a stale expected ts. Re-entrancy guard is mandatory.
+3. **VIDEO mode caches the previous bounding box** to skip palm detection. When tracking fails AND the next frame timestamp is bad/the GPU pipeline is wedged, the reset path also fails — explaining why the gap is hundreds of frames, not a few.
+4. **GPU delegate WebGL context loss is unrecoverable in tasks-vision** (GH #4720, #2528, #5122). Windows + integrated GPU + driver hiccups can silently lose context; the only recovery is page reload (or detector recreate). HandLandmarker provides no `oncontextlost` hook.
+5. **`setInterval` is throttled by Chromium and degrades after MediaPipe loads** (GH #3123 — confirmed for Holistic, same WASM/GL stack). `requestVideoFrameCallback` is the maintainer-recommended pump.
+6. **Drawing the video to a canvas every frame is unnecessary work**; passing the `<video>` element directly to `detectForVideo(video, ts)` is the documented path. Canvas is only needed for the minimized-window case, and even then `requestVideoFrameCallback` keeps firing on a playing video element regardless of window minimization.
+7. **`min_hand_detection_confidence` is non-monotonic** (GH #5293) — lowering 0.5 → 0.3 can REDUCE detections, not increase them. The user's recent change may have made things worse.
+8. **Memory leaks in HandLandmarker GPU delegate fixed in 0.10.31** (GH #5626, #5652). Pin to >= 0.10.31; if older, this alone could explain progressive slowdowns.
+9. **Handedness assumes selfie-mirrored input.** Non-mirrored frames produce flipped/confused left/right labels. The HandControl X-flip in IntentEmitter occurs AFTER MediaPipe; if the canvas pumped to MediaPipe is also flipped, the labels will be wrong. If it's NOT flipped, then handedness is correct but the cursor X is mirrored — so the team likely double-corrects, producing the "right=absent left=idle" glitch.
+10. **`numHands: 2` roughly doubles inference cost**; `numHands: 1` halves the per-frame budget and is sufficient for cursor control.
+
+**Output:** Returned directly as final assistant message (no .md report per agent rules).

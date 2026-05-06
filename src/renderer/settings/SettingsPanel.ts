@@ -93,6 +93,17 @@ export interface RendererSettings {
   bindingProfiles?: BindingProfile[];
   /** v2 — currently active profile id. */
   activeProfileId?: string;
+  /** cursor-smoothness-optimization Phase 3 — pointer acceleration tuning. */
+  cursorAccel?: {
+    enabled: boolean;
+    baseGain: number;
+    accelGain: number;
+    vMin: number;
+    vMax: number;
+  };
+  /** BUG-04 follow-up — gesto pausa (entrambe le mani aperte ≥ 1500ms).
+   *  Default false: scattava troppo facilmente in dogfood. */
+  pauseGestureEnabled?: boolean;
 }
 
 interface PanelDeps {
@@ -140,6 +151,21 @@ interface PanelDeps {
    * Optional — older callers fall back to console.warn-equivalent behavior.
    */
   showToast?: (toast: { level: 'info' | 'warn' | 'error'; message: string; durationMs?: number }) => void;
+  /**
+   * cursor-smoothness-optimization AC-3.4: live FPS read-out shown in the
+   * Advanced section. AppRoot wires this to `tracker.getFps()`. Optional —
+   * older callers (and tests without a tracker) just see a "n/a" line.
+   */
+  getFps?: () => number;
+  /**
+   * BUG-04 zero-gap diagnostics. AppRoot wires this to
+   * `tracker.getDiagnostics()`. Optional — older callers don't see the
+   * extra rows.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  getDiagnostics?: () => any | null;
+  /** BUG-04: reset all tracking diagnostics counters. */
+  resetDiagnostics?: () => void;
 }
 
 /** Defaults for ghostOverlay in case the loaded settings omit it (v1 file). */
@@ -274,7 +300,7 @@ function renderPanel(root: HTMLDivElement, draft: RendererSettings, deps: PanelD
     { id: 'sfondo', label: 'Sfondo & Ghost', build: () => makeBackgroundSection(draft, deps) },
     { id: 'feedback', label: 'Feedback', build: () => makeFeedbackSection(draft) },
     { id: 'gesti', label: 'Gesti', build: () => buildGestiPane(draft, deps) },
-    { id: 'avanzate', label: 'Avanzate', build: () => makeAdvancedSection(draft) },
+    { id: 'avanzate', label: 'Avanzate', build: () => makeAdvancedSection(draft, deps) },
   ];
 
   const panes: Record<string, HTMLElement> = {};
@@ -780,17 +806,123 @@ function makeAudioSection(draft: RendererSettings): HTMLElement {
   return sec;
 }
 
-function makeAdvancedSection(draft: RendererSettings): HTMLElement {
+function makeAdvancedSection(draft: RendererSettings, deps: PanelDeps): HTMLElement {
   const sec = makeSection('Advanced  ·  gesture tuning');
+  // cursor-smoothness-optimization AC-3.4: live FPS read-out. Updated every
+  // 1 s while the panel is mounted; auto-clears when the row is removed.
+  // BUG-04 task plan AC-3.4: diagnostics rows appended below FPS.
+  if (typeof deps.getFps === 'function' || typeof deps.getDiagnostics === 'function') {
+    const fpsRow = document.createElement('div');
+    fpsRow.className = 'hc-field';
+    fpsRow.id = 'hc-set-fps';
+    const lbl = document.createElement('label');
+    lbl.textContent = 'FPS tracking';
+    fpsRow.appendChild(lbl);
+    const fpsVal = document.createElement('span');
+    fpsVal.className = 'hc-readout';
+    fpsVal.textContent = '—';
+    fpsRow.appendChild(fpsVal);
+    sec.appendChild(fpsRow);
+
+    // BUG-04: 6 diagnostic rows (read-only) + reset button.
+    const makeRow = (id: string, label: string): HTMLSpanElement => {
+      const row = document.createElement('div');
+      row.className = 'hc-field';
+      row.id = id;
+      const l = document.createElement('label');
+      l.textContent = label;
+      row.appendChild(l);
+      const v = document.createElement('span');
+      v.className = 'hc-readout';
+      v.textContent = '—';
+      row.appendChild(v);
+      sec.appendChild(row);
+      return v;
+    };
+    const diagFramesProc = makeRow('hc-diag-processed', 'Frame processati');
+    const diagFramesEmpty = makeRow('hc-diag-empty', 'Frame vuoti');
+    const diagFramesDropped = makeRow('hc-diag-dropped', 'Re-entry drops');
+    const diagRecreates = makeRow('hc-diag-recreates', 'Recreates');
+    const diagLatency = makeRow('hc-diag-latency', 'Latenza p99');
+    const diagPump = makeRow('hc-diag-pump', 'Pump');
+
+    if (typeof deps.resetDiagnostics === 'function') {
+      const resetRow = document.createElement('div');
+      resetRow.className = 'hc-field';
+      const btn = document.createElement('button');
+      btn.id = 'hc-diag-reset';
+      btn.textContent = 'Reset diagnostics';
+      btn.className = 'hc-btn hc-btn-secondary';
+      btn.addEventListener('click', () => deps.resetDiagnostics?.());
+      resetRow.appendChild(btn);
+      sec.appendChild(resetRow);
+    }
+
+    const tick = (): void => {
+      if (!fpsRow.isConnected) {
+        clearInterval(handle);
+        return;
+      }
+      const fps = deps.getFps?.() ?? 0;
+      fpsVal.textContent = fps > 0 ? fps.toFixed(0) + ' fps' : 'n/a';
+      const d = deps.getDiagnostics?.();
+      if (d) {
+        diagFramesProc.textContent = String(d.framesProcessed ?? 0);
+        const proc = Number(d.framesProcessed) || 0;
+        const emp = Number(d.framesEmpty) || 0;
+        const pct = proc > 0 ? ((emp / proc) * 100).toFixed(1) : '0';
+        diagFramesEmpty.textContent = `${emp} (${pct}%)`;
+        diagFramesDropped.textContent = String(d.framesDropped ?? 0);
+        const r = d.recreates ?? {};
+        diagRecreates.textContent = `throw=${r.throw ?? 0} empty=${r.emptyWatchdog ?? 0} gpu=${r.webglContextLost ?? 0}`;
+        const l99 = Number(d.inferenceMs?.p99) || 0;
+        const lavg = Number(d.inferenceMs?.avg) || 0;
+        diagLatency.textContent = l99 > 0 ? `${lavg.toFixed(1)} avg / ${l99.toFixed(1)} p99 ms` : 'n/a';
+        diagPump.textContent = String(d.pumpKind ?? 'unknown');
+      }
+    };
+    const handle = setInterval(tick, 1000);
+    tick();
+  }
   sec.appendChild(makeSlider('Pinch threshold', draft.pinchThreshold, 0.02, 0.12, 0.005, (v) => {
     draft.pinchThreshold = v;
   }, 'hc-set-pinch', (v) => v.toFixed(3)));
+  // cursor-smoothness-optimization AC-2.4: 3 sliders — range allargati per
+  // poter raggiungere i nuovi default tunati (1.5 / 0.1 / 1.0) e oltre.
+  // Più alto mincutoff = meno jitter at-rest, più lag. Più alto beta = meno
+  // lag in flick, più jitter. dcutoff resta tipicamente 1.0 (Casiez).
   sec.appendChild(makeSlider('Filter mincutoff (Hz)', draft.filter.mincutoff, 0.1, 3.0, 0.05, (v) => {
     draft.filter.mincutoff = v;
   }, 'hc-set-mincutoff', (v) => v.toFixed(2)));
-  sec.appendChild(makeSlider('Filter beta', draft.filter.beta, 0, 0.05, 0.001, (v) => {
+  sec.appendChild(makeSlider('Filter beta', draft.filter.beta, 0.001, 0.5, 0.001, (v) => {
     draft.filter.beta = v;
   }, 'hc-set-beta', (v) => v.toFixed(3)));
+  sec.appendChild(makeSlider('Filter dcutoff (Hz)', draft.filter.dcutoff, 0.1, 3.0, 0.05, (v) => {
+    draft.filter.dcutoff = v;
+  }, 'hc-set-dcutoff', (v) => v.toFixed(2)));
+
+  // cursor-smoothness-optimization Phase 3 — pointer acceleration controls.
+  const accel = draft.cursorAccel ?? {
+    enabled: false, baseGain: 1.0, accelGain: 1.5, vMin: 0.05, vMax: 0.5,
+  };
+  if (!draft.cursorAccel) draft.cursorAccel = accel;
+  sec.appendChild(makeToggle('Accelerazione cursore', accel.enabled, (v) => {
+    accel.enabled = v;
+  }, 'hc-set-accel-enabled'));
+  sec.appendChild(makeSlider('Acc · gain max', accel.accelGain, 0, 3.0, 0.1, (v) => {
+    accel.accelGain = v;
+  }, 'hc-set-accel-gain', (v) => v.toFixed(2)));
+  sec.appendChild(makeSlider('Acc · vMax (u/s)', accel.vMax, 0.1, 1.5, 0.05, (v) => {
+    accel.vMax = v;
+  }, 'hc-set-accel-vmax', (v) => v.toFixed(2)));
+
+  // BUG-04 follow-up — gesto pausa toggle (default off).
+  sec.appendChild(makeToggle(
+    'Gesto pausa (entrambe le mani aperte ≥ 1.5s)',
+    draft.pauseGestureEnabled ?? false,
+    (v) => { draft.pauseGestureEnabled = v; },
+    'hc-set-pause-gesture',
+  ));
   return sec;
 }
 

@@ -576,12 +576,13 @@ export async function bootstrap(): Promise<void> {
   }
 
   // 7. ShortcutGuard.
-  // BUG-03 round 6: Esc is repurposed as a context-aware safety key.
-  //   - If FSM is in DICTATING → only force back to IDLE (escape from a
-  //     stuck dictation without closing the app).
-  //   - If FSM is in any other state → full quit (legacy behavior).
-  // Rationale: a stuck-DICTATING state from a false-positive fist used to
-  // require either a 30-second wait or quitting the app — both bad UX.
+  // Esc è una safety key context-aware. NON chiude più l'app per evitare
+  // chiusure accidentali (l'utente premeva Esc per riflesso post-dettatura
+  // e l'app quittava). Comportamento attuale:
+  //   - In DICTATING → forceIdle (uscita dalla dettatura).
+  //   - In qualsiasi altro stato → panicReleaseAll (rilascia modificatori
+  //     e mouse button stuck) + toast informativo. NESSUN quit.
+  // Per chiudere l'app: tray → "Esci" o la X della finestra.
   const shortcutGuard = new ShortcutGuard(
     os,
     () => {
@@ -594,9 +595,8 @@ export async function bootstrap(): Promise<void> {
         });
         return;
       }
-      // Quit gracefully; before-quit hook will run panicReleaseAll again
-      // as a belt-and-braces.
-      app.quit();
+      // No-op sul quit: panicReleaseAll + toast sono già stati eseguiti
+      // da ShortcutGuard.handlePanic() prima di invocare questo callback.
     },
     (toast) => bridge.emitToast(toast),
   );
@@ -1184,6 +1184,7 @@ function createWindow(bridge: IPCBridge): BrowserWindow {
           message.startsWith('[bug01-')
           || message.startsWith('[bug02-')
           || message.startsWith('[bug03-')
+          || message.startsWith('[track-')
         ) {
           // level 0=verbose, 1=info, 2=warning, 3=error
           const prefix = level >= 3 ? '[renderer/error]' : level >= 2 ? '[renderer/warn]' : '[renderer]';
