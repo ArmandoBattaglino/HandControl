@@ -564,6 +564,20 @@ export class OSController {
     return this.lastCursorPx ? { x: this.lastCursorPx.x, y: this.lastCursorPx.y } : null;
   }
 
+  /**
+   * BUG-04 follow-up — sincronizza `lastCursorPx` con la posizione corrente
+   * dell'OS senza chiamare SetCursorPos. Usato da AppShell dopo un
+   * MOUSE→HAND transition: durante il MOUSE mode l'utente sposta il cursore
+   * col mouse fisico e `lastCursorPx` rimane fermo all'ultima posizione
+   * hand-driven. Senza questa sync, il primo displacement check post-reclaim
+   * vede un delta enorme (vecchio lastSet vs cursore attuale) e re-flippa a
+   * MOUSE per falso positivo. Chiama questo metodo dopo il reclaim per
+   * resettare la baseline a dove il cursore è ORA.
+   */
+  noteCursorPos(xPx: number, yPx: number): void {
+    this.lastCursorPx = { x: xPx, y: yPx };
+  }
+
   // ---- Event subscription (AREA v2-5) ----------------------------------
 
   /**

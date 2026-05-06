@@ -60,12 +60,20 @@ const DEFAULT_COOLDOWN_MS = 350;
 /**
  * Gesture/hand pairs that the renderer-side IntentEmitter ALREADY converts
  * into a CLICK Intent via the FSM-driven click path. BindingDispatcher
- * suppresses duplicate `click` actions for these (see Fase 1 limitation in
- * the file header). Anything else (e.g. swipe, scissors, fist) is fair game.
+ * suppresses duplicate `click` actions for these.
+ *
+ * BUG-04 follow-up: aggiunte le coppie Left. Senza queste, un binding del
+ * profilo default `pinch_thumb_index Left → click LEFT` faceva fire click
+ * sul RISING EDGE (al primo contatto pollice-indice), bypassando il
+ * release-fire + debounce di handleLeftClick — sintomo "il click avviene
+ * al primo contatto" che persisteva nonostante i fix sull'IntentEmitter.
+ * IntentEmitter resta l'autorità unica per i click pinch su ENTRAMBE le mani.
  */
 const INTENT_EMITTER_CLICK_PAIRS: ReadonlyArray<{ gesture: GestureLabel; hand: Hand }> = [
   { gesture: 'pinch_thumb_index', hand: 'Right' },
   { gesture: 'pinch_thumb_middle', hand: 'Right' },
+  { gesture: 'pinch_thumb_index', hand: 'Left' },
+  { gesture: 'pinch_thumb_middle', hand: 'Left' },
 ];
 
 /**

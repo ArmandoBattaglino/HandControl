@@ -36,6 +36,20 @@ import type { IntentHandler, IntentAck } from '../ipc/IPCBridge';
 import type { ControlStateService } from '../control/ControlStateService';
 
 /**
+ * BUG-04 follow-up — soglia displacement per detection mouse fisico.
+ * Prima di un MOVE_CURSOR, se il cursore OS differisce dalla posizione
+ * dell'ultimo SetCursorPos di HandControl di >= questa quantità, l'utente
+ * ha mosso il mouse fisico tra i due emit. Flip a MOUSE.
+ *
+ * Soglia 30 px (abbassata da 50 in dogfood): a 50 px movimenti lenti del
+ * mouse fisico (5-30 px tra emit HandControl a 30 fps) NON facevano
+ * scattare la detection — HandControl sovrascriveva con SetCursorPos prima
+ * che il displacement si accumulasse. 30 px è sotto la soglia di un
+ * movimento intenzionale tipico ma sopra il jitter OS / hand emit drift.
+ */
+const CURSOR_DISPLACEMENT_THRESHOLD_PX = 30;
+
+/**
  * Handle exposed by STTService (AREA 6). FSMReducer drives audio capture
  * lifecycle through this opaque interface so we don't import STTService
  * directly (avoids smart-whisper loading during AREA 5 tests).
@@ -53,6 +67,13 @@ export interface SttHandle {
  */
 export interface CursorMonitorHandle {
   noteHandControlMove(xPx: number, yPx: number): void;
+  /** Displacement detection (BUG-04 follow-up): legge la posizione corrente
+   *  del cursore OS. Il reducer la confronta con `os.getLastCursorPx()` PRIMA
+   *  di emettere il prossimo MOVE_CURSOR; se il cursore è stato spostato dal
+   *  mouse fisico (delta grande tra l'ultima posizione hand-driven e quella
+   *  attuale), abbiamo confermato motion fisica e flippiamo a MOUSE.
+   *  Optional per back-compat con test che mockano `CursorMonitorHandle`. */
+  getOsCursorPos?(): { x: number; y: number } | null;
 }
 
 export class FSMReducer implements IntentHandler {
@@ -254,6 +275,39 @@ export class FSMReducer implements IntentHandler {
         if (this.state === 'DICTATING') {
           return { ok: false, reason: 'mode_invariant' };
         }
+
+        // BUG-04 follow-up — DISPLACEMENT DETECTION.
+        // Prima del SetCursorPos verifichiamo se il cursore OS è ancora dove
+        // l'avevamo messo all'ultimo MOVE_CURSOR. Se differisce di molto (>
+        // CURSOR_DISPLACEMENT_THRESHOLD_PX), l'utente ha mosso il mouse
+        // fisico tra il nostro emit precedente e questo. SystemCursorMonitor
+        // da solo non può rilevarlo perché HandControl sovrascrive
+        // continuamente con SetCursorPos a 30 fps. Solo qui, prima di
+        // sovrascrivere, possiamo "vedere" la motion fisica.
+        if (this.cursorMonitor && this.controlState
+            && this.controlState.getSource() === 'HAND'
+            && typeof this.cursorMonitor.getOsCursorPos === 'function') {
+          const osCur = this.cursorMonitor.getOsCursorPos();
+          const lastSet = this.os.getLastCursorPx();
+          if (osCur && lastSet) {
+            const dx = osCur.x - lastSet.x;
+            const dy = osCur.y - lastSet.y;
+            const displacement = Math.sqrt(dx * dx + dy * dy);
+            if (displacement >= CURSOR_DISPLACEMENT_THRESHOLD_PX) {
+              if (this.debug) {
+                // eslint-disable-next-line no-console
+                console.warn(
+                  `[bug04-displacement] cursor displaced ${displacement | 0}px `
+                  + `(os=${osCur.x},${osCur.y} lastSet=${lastSet.x},${lastSet.y}) `
+                  + `→ flip to MOUSE`,
+                );
+              }
+              this.controlState.setSource('MOUSE', 'displacement');
+              return { ok: false, reason: 'mouse_control_active' };
+            }
+          }
+        }
+
         await this.os.moveCursor(intent.x, intent.y);
         // Step 2 of minimize-control-fix.md: anchor the cursor monitor on
         // EVERY successful MOVE_CURSOR (not throttled) so the settle window

@@ -102,6 +102,104 @@ describe('IntentEmitter — cursor tracking', () => {
 
   // BUG-04 follow-up: open_palm e thumbs_up sono pose neutre — devono
   // permettere al cursore di muoversi (in passato bloccavano).
+  it('left pinch fires click ON RELEASE (release-fire + 150ms debounce, BUG-04 follow-up)', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    // Pinch held for ~330ms (10 frames @ 33ms ≥ MIN_TAP=80ms, < DRAG_HOLD=1000ms).
+    for (let i = 0; i < 10; i++) {
+      frames.push([hand('pinch_thumb_index', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    // Release: 6 frames idle = 198ms > 150ms debounce.
+    for (let i = 0; i < 6; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.click as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect((calls.click as ReturnType<typeof vi.fn>).mock.calls[0]![0]).toBe('LEFT');
+  });
+
+  it('left pinch absorbs short flicker — single click only', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 5; i++) {
+      frames.push([hand('pinch_thumb_index', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    // Flicker idle (2 frames = 66ms < 80ms debounce — absorbed).
+    for (let i = 0; i < 2; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    for (let i = 0; i < 5; i++) {
+      frames.push([hand('pinch_thumb_index', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    // Final release confirmed (4 frames idle = 132ms > 80ms).
+    for (let i = 0; i < 4; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.click as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+  });
+
+  it('left pinch flicker too short (< MIN_TAP) does NOT fire click', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    // Brief pinch flicker — 1 frame @ 33ms < MIN_TAP=80ms.
+    frames.push([hand('pinch_thumb_index', 'Left', { x: 0.4, y: 0.5 })]);
+    // Release immediately.
+    for (let i = 0; i < 5; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.click as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it('left pinch held >= 1000ms promotes to drag (mouseDown LEFT), release ends drag', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    // Hold pinch for ~1320ms (40 frames @ 33ms ≥ DRAG_HOLD=1000ms).
+    for (let i = 0; i < 40; i++) {
+      frames.push([hand('pinch_thumb_index', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    // Release: 6 frames idle = 198ms > debounce 150ms.
+    for (let i = 0; i < 6; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    expect((calls.dragStart as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect((calls.dragEnd as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    // Drag does NOT also produce a click.
+    expect((calls.click as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it('fist appearing during left pinch hold cancels pending click (dictation gesture)', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    // Pinch held briefly.
+    for (let i = 0; i < 4; i++) {
+      frames.push([hand('pinch_thumb_index', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    // Then transition to fist (user closing the hand for dictation).
+    for (let i = 0; i < 5; i++) {
+      frames.push([hand('fist', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    // Then release.
+    for (let i = 0; i < 5; i++) {
+      frames.push([hand('idle', 'Left', { x: 0.4, y: 0.5 })]);
+    }
+    drive(e, frames, 1000, 33);
+    // No spurious click — pinch transition into fist must cancel the click.
+    expect((calls.click as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
   it('emits moveCursor when right hand label is open_palm (cursor pose, not blocking)', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
@@ -310,14 +408,13 @@ describe('IntentEmitter — click', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
-    // 200ms of pinch held, then release
     const frames: ClassifiedHand[][] = [];
-    // 200ms / 33ms ≈ 7 pinch frames (>= CLICK_PINCH 150ms, < DRAG_TRIGGER 400ms)
+    // ~230ms pinch (≥ CLICK_PINCH 150ms)
     for (let i = 0; i < 7; i++) {
       frames.push([hand('pinch_thumb_index', 'Right', { x: 0.5, y: 0.5 })]);
     }
-    // Release frames (idle)
-    for (let i = 0; i < 3; i++) {
+    // Release: 6 frames idle = 198ms > 150ms debounce.
+    for (let i = 0; i < 6; i++) {
       frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
     }
     drive(e, frames, 1000, 33);
@@ -335,13 +432,29 @@ describe('IntentEmitter — click', () => {
     for (let i = 0; i < 7; i++) {
       frames.push([hand('pinch_thumb_middle', 'Right', { x: 0.4, y: 0.4 })]);
     }
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 6; i++) {
       frames.push([hand('idle', 'Right', { x: 0.4, y: 0.4 })]);
     }
     drive(e, frames, 1000, 33);
     const clicks = (calls.click as ReturnType<typeof vi.fn>).mock.calls;
     expect(clicks.length).toBe(1);
     expect(clicks[0]![0]).toBe('RIGHT');
+  });
+
+  // BUG-04 follow-up — debounce assorbe il flicker pinch→idle→pinch
+  // dell'hysteresis band del classifier (PINCH_ENTER 0.05/EXIT 0.08).
+  it('right pinch absorbs short flicker — single click only', () => {
+    const { api, calls } = makeApi();
+    const e = new IntentEmitter(api);
+    e.setDictationEnabled(true);
+    const frames: ClassifiedHand[][] = [];
+    for (let i = 0; i < 5; i++) frames.push([hand('pinch_thumb_index', 'Right', { x: 0.5, y: 0.5 })]);
+    // Flicker idle 2 frames = 66ms < 80ms debounce.
+    for (let i = 0; i < 2; i++) frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
+    for (let i = 0; i < 5; i++) frames.push([hand('pinch_thumb_index', 'Right', { x: 0.5, y: 0.5 })]);
+    for (let i = 0; i < 4; i++) frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
+    drive(e, frames, 1000, 33);
+    expect((calls.click as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -350,31 +463,30 @@ describe('IntentEmitter — click', () => {
 // ---------------------------------------------------------------------------
 
 describe('IntentEmitter — left-hand click', () => {
-  it('left pinch_thumb_index → click LEFT on rising edge', () => {
+  it('left pinch_thumb_index → click LEFT on release (release-fire)', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    // Idle baseline
     for (let i = 0; i < 3; i++) frames.push([hand('idle', 'Left', { x: 0.3, y: 0.5 })]);
-    // Pinch
+    // Pinch held ≥ MIN_TAP (80ms): 5 frames = 165ms.
     for (let i = 0; i < 5; i++) frames.push([hand('pinch_thumb_index', 'Left', { x: 0.3, y: 0.5 })]);
-    // Release
-    for (let i = 0; i < 3; i++) frames.push([hand('idle', 'Left', { x: 0.3, y: 0.5 })]);
+    // Release confirmed by debounce: 6 frames idle = 198ms > 150ms.
+    for (let i = 0; i < 6; i++) frames.push([hand('idle', 'Left', { x: 0.3, y: 0.5 })]);
     drive(e, frames, 1000, 33);
     const clicks = (calls.click as ReturnType<typeof vi.fn>).mock.calls;
     expect(clicks.length).toBe(1);
     expect(clicks[0]![0]).toBe('LEFT');
   });
 
-  it('left pinch_thumb_middle → click RIGHT on rising edge', () => {
+  it('left pinch_thumb_middle → click RIGHT on release (release-fire)', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
     for (let i = 0; i < 3; i++) frames.push([hand('idle', 'Left', { x: 0.3, y: 0.5 })]);
     for (let i = 0; i < 5; i++) frames.push([hand('pinch_thumb_middle', 'Left', { x: 0.3, y: 0.5 })]);
-    for (let i = 0; i < 3; i++) frames.push([hand('idle', 'Left', { x: 0.3, y: 0.5 })]);
+    for (let i = 0; i < 6; i++) frames.push([hand('idle', 'Left', { x: 0.3, y: 0.5 })]);
     drive(e, frames, 1000, 33);
     const clicks = (calls.click as ReturnType<typeof vi.fn>).mock.calls;
     expect(clicks.length).toBe(1);
@@ -406,28 +518,25 @@ describe('IntentEmitter — left-hand click', () => {
 // Drag
 // ---------------------------------------------------------------------------
 
-describe('IntentEmitter — drag', () => {
-  it('promotes a long pinch to drag and emits dragStart, moveCursor, dragEnd', () => {
+describe('IntentEmitter — drag (BUG-04 follow-up: now on LEFT hand only)', () => {
+  it('right pinch held long does NOT promote to drag (drag moved to LEFT)', () => {
     const { api, calls } = makeApi();
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    // Hold 600ms pinch (well > DRAG_TRIGGER 400ms), with movement
-    for (let i = 0; i < 18; i++) {
+    for (let i = 0; i < 25; i++) {
       const x = 0.4 + i * 0.005;
       frames.push([hand('pinch_thumb_index', 'Right', { x, y: 0.5 })]);
     }
-    // Release
-    for (let i = 0; i < 3; i++) {
+    // Release: 6 frames idle ≥ debounce 150ms.
+    for (let i = 0; i < 6; i++) {
       frames.push([hand('idle', 'Right', { x: 0.5, y: 0.5 })]);
     }
     drive(e, frames, 1000, 33);
-
-    expect((calls.dragStart as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
-    expect((calls.dragEnd as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
-    expect((calls.moveCursor as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(2);
-    // No click should fire when promotion to drag occurred
-    expect((calls.click as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+    // Drag NOT triggered from right hand anymore.
+    expect((calls.dragStart as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+    expect((calls.dragEnd as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+    expect((calls.click as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -443,12 +552,12 @@ describe('IntentEmitter — PTT dictation (press-and-hold)', () => {
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    // Hold fist for ~330 ms (10 frames @ 33ms ≥ PTT_MIN_HOLD_MS=120).
+    // Hold fist for ~330 ms (10 frames @ 33ms ≥ PTT_MIN_HOLD_MS=60).
     for (let i = 0; i < 10; i++) {
       frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
     }
-    // Release.
-    for (let i = 0; i < 3; i++) {
+    // Release: 9 frames idle = 297ms > PTT_RELEASE_DEBOUNCE_MS=250.
+    for (let i = 0; i < 9; i++) {
       frames.push([hand('idle', 'Left', { x: 0.2, y: 0.5 })]);
     }
     drive(e, frames, 1000, 33);
@@ -461,8 +570,8 @@ describe('IntentEmitter — PTT dictation (press-and-hold)', () => {
     const e = new IntentEmitter(api);
     e.setDictationEnabled(true);
     const frames: ClassifiedHand[][] = [];
-    // Only 2 frames @ 33ms = 66ms < PTT_MIN_HOLD_MS (120ms).
-    for (let i = 0; i < 2; i++) {
+    // Only 1 frame @ 33ms = 33ms < PTT_MIN_HOLD_MS (60ms).
+    for (let i = 0; i < 1; i++) {
       frames.push([hand('fist', 'Left', { x: 0.2, y: 0.5 })]);
     }
     for (let i = 0; i < 5; i++) {

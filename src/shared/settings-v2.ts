@@ -176,7 +176,10 @@ export const PttSafetyConfig = z.object({
   // dictation rarely exceeds 8 s (the 60 s buffer cap is a separate hard
   // limit). 10 s is enough for a long sentence but fast enough to release
   // the user from a stuck DICTATING state if the classifier gets confused.
-  maxHoldMs: z.number().int().min(1000).max(120000).default(10000),
+  // BUG-04 follow-up: bumped 10000 → 30000ms per consentire frasi lunghe
+  // (15-25s di dettatura). Il safety net resta come hard cap per casi
+  // davvero degeneri (gesture incastrata).
+  maxHoldMs: z.number().int().min(1000).max(120000).default(30000),
   handLostGraceMs: z.number().int().min(0).max(5000).default(500),
   /** Fraction of screen diagonal — 0.10 = 10%. */
   cursorEscapeDeltaPct: z.number().min(0).max(1).default(0.1),

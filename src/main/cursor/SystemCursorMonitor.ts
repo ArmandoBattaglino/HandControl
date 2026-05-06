@@ -192,6 +192,22 @@ export class SystemCursorMonitor extends EventEmitter {
   }
 
   /**
+   * BUG-04 follow-up — leggi la posizione corrente del cursore OS.
+   * Usato dal FSMReducer per il displacement check pre-MOVE_CURSOR.
+   * Returns null se Electron's screen module non è disponibile (raro,
+   * solo in teardown / test mock).
+   */
+  getOsCursorPos(): { x: number; y: number } | null {
+    if (this.disposed) return null;
+    try {
+      const p = screen.getCursorScreenPoint();
+      return { x: p.x, y: p.y };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Update the active control source so subsequent ticks pick the right
    * threshold (Step 3 / minimize-control-fix.md). Idempotent.
    */

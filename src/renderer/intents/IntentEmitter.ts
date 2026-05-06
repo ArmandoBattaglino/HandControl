@@ -135,6 +135,12 @@ const SHORTCUT_COOLDOWN_KEYS: Record<
 
 const SWIPE_WINDOW_MS = 300;
 
+/** Cooldown tra 2 click consecutivi del left-hand. 200ms: con il debounce
+ *  80ms confermato, è impossibile avere 2 click spuri da flicker; serve
+ *  solo a evitare burst da labeling instabile. Permette double-click
+ *  intenzionali umani (~250-400ms tra click). */
+const LEFT_CLICK_COOLDOWN_MS = 200;
+
 // Cursor coasting (BUG-04 follow-up). Quando MediaPipe perde il tracking
 // per brevi finestre (motion blur, hand parzialmente fuori frame), invece
 // di congelare il cursore continuiamo a emettere `moveCursor` con
@@ -156,10 +162,43 @@ const SWIPE_VELOCITY = 0.6; // normalized units / sec, dominant axis
 //
 // Min hold filtra il flicker MediaPipe (un singolo frame "fist" spurio
 // non innesca dettatura).
-/** Minimum fist hold (ms) before DICTATE_START fires. Filters MediaPipe flicker. */
-const PTT_MIN_HOLD_MS = 120;
-/** Cooldown dopo DICTATE_STOP per evitare double-fire da bordi rumorosi. */
-const PTT_COOLDOWN_MS = 300;
+/** Minimum fist hold (ms) before DICTATE_START fires.
+ *  60ms = 2 frame webcam — attivazione quasi immediata; filtra solo i
+ *  fist-flicker più brevi del classifier (singolo frame spurio). */
+const PTT_MIN_HOLD_MS = 60;
+/** Cooldown dopo DICTATE_STOP per evitare doppio-attivazione da bordi
+ *  rumorosi del classifier. 150ms permette comunque sequenze rapide di
+ *  dettatura. */
+const PTT_COOLDOWN_MS = 150;
+/** Debounce sul falling edge del fist: prima di emettere DICTATE_STOP,
+ *  aspettiamo questo intervallo di non-fist continuativo. 250ms (BUG-04
+ *  follow-up: aumentato da 50) tollera flicker classifier prolungati (~200ms
+ *  in alcune angolazioni della mano) durante hold lunghi senza interrompere
+ *  la dettatura mid-frase. Apertura intenzionale della mano dura sempre
+ *  >250ms quindi lo stop reattivo resta percepito come istantaneo. */
+const PTT_RELEASE_DEBOUNCE_MS = 250;
+
+// BUG-04 follow-up — left-hand pinch FSM (release-fire + hold-to-drag).
+// Sostituisce la vecchia rising-edge logic che soffriva di doppio click su
+// flicker MediaPipe. Comportamento attuale:
+//   - pinch held breve (≥ MIN_TAP, < DRAG_HOLD) → click LEFT/RIGHT su release
+//   - pinch held lungo (≥ DRAG_HOLD) → drag start; release → drag end
+//   - durante hold, label `fist` → cancel click/drag (l'utente sta chiudendo
+//     il pugno per la dettatura)
+/** Filtro flicker: pinch più breve di questa durata NON viene considerato
+ *  click intenzionale (gli accidental flicker MediaPipe durano ~33-66ms). */
+const LEFT_PINCH_MIN_TAP_MS = 80;
+/** Hold per attivare il drag con il pinch sinistro (richiesta utente:
+ *  "se tengo per più di un secondo l'index pinch della mano sinistra ho
+ *  la possibilità di tenere cliccato con il mouse sinistro"). */
+const LEFT_PINCH_DRAG_HOLD_MS = 1000;
+/** Release debounce: il rilascio del pinch è confermato solo dopo questo
+ *  intervallo di idle continuativo. Filtra flicker `pinch → idle → pinch`
+ *  causato dall'hysteresis stretta del classifier (banda PINCH_ENTER=0.05 /
+ *  PINCH_EXIT=0.08). 80ms (BUG-04 follow-up: ridotto da 150) — sufficiente a
+ *  filtrare flicker tipici (33-66ms) ma con latenza percepita minima tra
+ *  rilascio fisico e click. */
+const LEFT_PINCH_RELEASE_DEBOUNCE_MS = 80;
 
 type HoldKey = GestureLabel | 'both_open' | 'left_fist';
 
@@ -202,17 +241,35 @@ export class IntentEmitter {
 
   /** Click-pinch hold tracking — set on enter, cleared on release. */
   private pinchKindHeld: 'pinch_thumb_index' | 'pinch_thumb_middle' | null = null;
+  /** Release debounce per il right-hand pinch (BUG-04 follow-up).
+   *  Stesso pattern di `leftPinchReleaseAt`: il release del pinch è
+   *  confermato solo dopo ≥ LEFT_PINCH_RELEASE_DEBOUNCE_MS di idle continuo,
+   *  filtrando il flicker MediaPipe `pinch → idle (50-150ms) → pinch` che
+   *  causava click spuri "al primo contatto". Si applica anche qui perché
+   *  con webcam specchiate la mano fisica sinistra può essere etichettata
+   *  come Right da MediaPipe → il pinch sinistro entra in handleRightHand. */
+  private rightPinchReleaseAt: number | null = null;
 
   /**
    * BUG-03 Round 11: rising-edge memory for the left-hand click. The
    * left hand fires CLICK on the rising edge of pinch_thumb_index /
-   * pinch_thumb_middle; we don't apply the same hold-then-release logic
-   * as the right hand because:
-   *   - the user's right is busy, they want a quick click
-   *   - drag (held pinch) on the left would conflict with future left-hand
-   *     gestures and is not strictly required.
+   * pinch_thumb_middle. Release-fire (BUG-04 follow-up):
+   *   - rising edge → 'down', start hold timer
+   *   - release before MIN_TAP → ignore (flicker)
+   *   - release between MIN_TAP and DRAG_HOLD → click LEFT/RIGHT
+   *   - hold ≥ DRAG_HOLD → 'dragging' (mouseDown LEFT)
+   *   - release while dragging → mouseUp LEFT
+   *   - if `fist` label appears during 'down'/'dragging' → cancel
+   *     (l'utente sta chiudendo il pugno per la dettatura, non click)
    */
-  private leftPinchLastLabel: 'pinch_thumb_index' | 'pinch_thumb_middle' | null = null;
+  private leftPinchState: 'idle' | 'down' | 'dragging' | 'cancelled' = 'idle';
+  private leftPinchStartedAt: number | null = null;
+  private leftPinchKind: 'pinch_thumb_index' | 'pinch_thumb_middle' | null = null;
+  /** Timestamp del primo frame di idle dopo un pinch attivo. Il release è
+   *  "confermato" (e click/dragEnd emesso) solo se idle continua per
+   *  ≥ LEFT_PINCH_RELEASE_DEBOUNCE_MS. Un pinch rilevato durante il
+   *  debounce window resetta a null (era flicker). */
+  private leftPinchReleaseAt: number | null = null;
   private leftClickLastFireMs = 0;
 
   /** Rate-limit diagnostic log per track-coast (1 line per second max). */
@@ -291,6 +348,11 @@ export class IntentEmitter {
   /** True when DICTATE_START has been emitted for the current fist hold.
    *  Prevents re-firing on every frame while the fist is still down. */
   private dictateStartedForCurrentHold = false;
+  /** Timestamp del primo frame non-fist dopo un fist-down attivo. Lo STOP
+   *  viene emesso solo se non-fist persiste per ≥ PTT_RELEASE_DEBOUNCE_MS,
+   *  filtrando flicker MediaPipe del classifier. Null quando il debounce
+   *  non è in corso. */
+  private fistReleaseAt: number | null = null;
   /** Wall time at which the current DICTATING session started; null when idle.
    *  Reset on every fist-release transition AND on any safety-net STOP. */
   private pttStartedAt: number | null = null;
@@ -434,6 +496,7 @@ export class IntentEmitter {
     this.lastMoveAt = 0;
     this.dragActive = false;
     this.pinchKindHeld = null;
+    this.rightPinchReleaseAt = null;
     this.leftSwipeSamples = [];
     this.pauseLatched = false;
     this.scissorsLast = null;
@@ -450,6 +513,12 @@ export class IntentEmitter {
     this.coast = null;
     this.lastCursorEmitTMs = 0;
     this.coastFrames = 0;
+    this.fistPhase = 'idle';
+    this.firstFistAt = null;
+    this.fistReleaseAt = null;
+    this.leftFistLastFrame = false;
+    this.dictateStartedForCurrentHold = false;
+    this.dictateCooldownUntil = 0;
   }
 
   /**
@@ -465,11 +534,13 @@ export class IntentEmitter {
     //  - right hand absent (no MOVE_CURSOR by design)
     //  - right hand present but classifier label != 'idle' (e.g. stuck pinch)
     //  - mode stuck in DICTATING (cursor frozen by mode invariant)
-    // Defensive: `window` is undefined in Node test environments, hence the
-    // typeof guard. The flag itself is opt-OUT (default on when in browser).
+    // BUG-04 follow-up: log diagnostici resi opt-IN (default OFF — attiva
+    // con `window.__HC_DEBUG__ = true` da DevTools console). Il log a 1Hz
+    // attraversava renderer→IPC→main stdout sotto `concurrently`, causando
+    // un mini-stall di 5-10ms ogni secondo (sintomo: blip al cursore).
     if (
       typeof window !== 'undefined' &&
-      (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false &&
+      (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ === true &&
       Math.floor(tMs / 1000) !== this.lastDebugSampleSec
     ) {
       this.lastDebugSampleSec = Math.floor(tMs / 1000);
@@ -487,7 +558,7 @@ export class IntentEmitter {
     // This helps the user understand when MediaPipe loses the hand vs. when
     // the cursor genuinely should be still.
     const dbg = typeof window !== 'undefined'
-      && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false;
+      && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ === true;
     if (!right) {
       if (this.rightAbsentStreak === 0) this.rightAbsentStreakStartMs = tMs;
       this.rightAbsentStreak++;
@@ -662,7 +733,7 @@ export class IntentEmitter {
       this.lastCursorEmitTMs = tMs;
       this.coastFrames++;
       if (typeof window !== 'undefined'
-          && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false
+          && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ === true
           && tMs - this.lastCoastLogAt > 1000) {
         this.lastCoastLogAt = tMs;
         // eslint-disable-next-line no-console
@@ -714,11 +785,12 @@ export class IntentEmitter {
       if (!rightAlsoPinching) {
         this.handleLeftClick(left, tMs);
       } else {
-        // Reset edge memory so a held pinch doesn't fire on release.
-        this.leftPinchLastLabel = null;
+        // Right is also pinching: reset state to avoid spurious release-fire
+        // when both hands return to idle.
+        this.resetLeftPinchState(tMs);
       }
     } else {
-      this.leftPinchLastLabel = null;
+      this.resetLeftPinchState(tMs);
     }
   }
 
@@ -785,44 +857,60 @@ export class IntentEmitter {
    * istantanea su bordi rumorosi.
    */
   private handlePttHold(leftFist: boolean, tMs: number): void {
-    const debug = (typeof window !== 'undefined' && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false);
+    const debug = (typeof window !== 'undefined' && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ === true);
 
-    const fistRising = leftFist && !this.leftFistLastFrame;
-    const fistFalling = !leftFist && this.leftFistLastFrame;
-    this.leftFistLastFrame = leftFist;
-
-    if (fistRising) {
-      if (this.fistPhase === 'idle' && tMs >= this.dictateCooldownUntil) {
+    // FIST attivo: cancella eventuale release pendente (era flicker).
+    if (leftFist) {
+      if (this.fistReleaseAt !== null) {
+        if (debug) console.info(
+          `[bug03-ptt] fist resumed during release-debounce (${(tMs - this.fistReleaseAt) | 0}ms) — flicker absorbed`,
+        );
+        this.fistReleaseAt = null;
+      }
+      // Rising edge: entra in 'fist-down'.
+      if (this.fistPhase === 'idle' && !this.leftFistLastFrame && tMs >= this.dictateCooldownUntil) {
         this.fistPhase = 'fist-down';
         this.firstFistAt = tMs;
         this.dictateStartedForCurrentHold = false;
         if (debug) console.info(`[bug03-ptt] fist-down at t=${tMs | 0}`);
       }
-    } else if (fistFalling) {
-      if (this.fistPhase === 'fist-down') {
-        const heldMs = this.firstFistAt !== null ? tMs - this.firstFistAt : 0;
-        this.fistPhase = 'idle';
-        this.firstFistAt = null;
-        if (this.dictateStartedForCurrentHold && this.mode === 'DICTATING') {
-          if (debug) {
-            console.warn(`[bug03-ptt] fist released after ${heldMs | 0}ms — DICTATE_STOP`);
-          }
-          this.dictateCooldownUntil = tMs + PTT_COOLDOWN_MS;
-          this.dictateStartedForCurrentHold = false;
-          this.forceDictateStop(null); // null = natural release, niente toast
-        } else if (debug) {
-          console.info(`[bug03-ptt] fist released too short (${heldMs | 0}ms < ${PTT_MIN_HOLD_MS}ms) — no DICTATE`);
-        }
+      this.leftFistLastFrame = true;
+      // Held fist: se passato MIN_HOLD e non ancora avviato, DICTATE_START.
+      if (this.fistPhase === 'fist-down'
+          && !this.dictateStartedForCurrentHold
+          && this.firstFistAt !== null
+          && tMs - this.firstFistAt >= PTT_MIN_HOLD_MS) {
+        this.dictateStartedForCurrentHold = true;
+        this.fireDictateStart(tMs);
       }
+      return;
     }
 
-    // Held fist: if we've passed MIN_HOLD and haven't already started, fire DICTATE_START.
-    if (this.fistPhase === 'fist-down'
-        && !this.dictateStartedForCurrentHold
-        && this.firstFistAt !== null
-        && tMs - this.firstFistAt >= PTT_MIN_HOLD_MS) {
-      this.dictateStartedForCurrentHold = true;
-      this.fireDictateStart(tMs);
+    // NON-FIST: candidato a release (con debounce).
+    this.leftFistLastFrame = false;
+    if (this.fistPhase !== 'fist-down') return;
+    if (this.fistReleaseAt === null) {
+      // Primo frame non-fist: avvia il debounce window.
+      this.fistReleaseAt = tMs;
+      return;
+    }
+    if (tMs - this.fistReleaseAt < PTT_RELEASE_DEBOUNCE_MS) {
+      // Ancora in debounce — aspetta.
+      return;
+    }
+    // Release CONFERMATO. heldMs = pinch duration prima del primo non-fist.
+    const releaseTMs = this.fistReleaseAt;
+    const heldMs = this.firstFistAt !== null ? releaseTMs - this.firstFistAt : 0;
+    this.fistPhase = 'idle';
+    this.firstFistAt = null;
+    this.fistReleaseAt = null;
+    if (this.dictateStartedForCurrentHold && this.mode === 'DICTATING') {
+      if (debug) console.warn(`[bug03-ptt] fist released after ${heldMs | 0}ms — DICTATE_STOP`);
+      this.dictateCooldownUntil = tMs + PTT_COOLDOWN_MS;
+      this.dictateStartedForCurrentHold = false;
+      this.forceDictateStop(null);
+    } else if (debug) {
+      console.info(`[bug03-ptt] fist released too short (${heldMs | 0}ms < ${PTT_MIN_HOLD_MS}ms) — no DICTATE`);
     }
   }
 
@@ -851,7 +939,7 @@ export class IntentEmitter {
     }
     if (!this.canFire('DICTATE', tMs, COOLDOWNS_MS.DICTATE)) {
       if (typeof window !== 'undefined'
-          && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
+          && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ === true) {
         // eslint-disable-next-line no-console
         console.warn(`[bug03-toggle] dictateStart skipped — DICTATE cooldown`);
       }
@@ -862,7 +950,7 @@ export class IntentEmitter {
     this.pttStartedAt = tMs;
     this.dictatingEntryRightTip = null;
     if (typeof window !== 'undefined'
-        && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
+        && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ === true) {
       // eslint-disable-next-line no-console
       console.warn(`[bug03-toggle] →dictateStart emitted (press-hold), mode=DICTATING`);
     }
@@ -891,7 +979,7 @@ export class IntentEmitter {
    */
   private forceDictateStop(reason: string | null): void {
     if (typeof window !== 'undefined'
-        && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
+        && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ === true) {
       // eslint-disable-next-line no-console
       console.warn(
         `[bug03-toggle] forceDictateStop reason=${reason ?? 'natural'} prevMode=${this.mode}`,
@@ -935,84 +1023,59 @@ export class IntentEmitter {
     const x = clamp01(fx);
     const y = clamp01(fy);
 
-    // Pinch handling — leading edge starts a hold timer; rising past
-    // CLICK_PINCH but below DRAG_TRIGGER plus a release fires CLICK; rising
-    // past DRAG_TRIGGER promotes to DRAGGING.
+    // Pinch handling on RIGHT hand — click on release con debounce 150ms.
+    // BUG-04 follow-up: drag rimosso (spostato sulla mano sinistra).
     if (right.label === 'pinch_thumb_index' || right.label === 'pinch_thumb_middle') {
       const kind = right.label;
+      // Pinch attivo: cancella eventuale release pendente (era flicker
+      // dell'hysteresis band PINCH_ENTER/EXIT).
+      if (this.rightPinchReleaseAt !== null) {
+        this.rightPinchReleaseAt = null;
+      }
       if (this.pinchKindHeld === null) {
         this.pinchKindHeld = kind;
         this.holdStart[kind] = tMs;
       } else if (this.pinchKindHeld !== kind) {
-        // Switching pinch kind cancels and restarts.
         this.cancelPinchHold();
         this.pinchKindHeld = kind;
         this.holdStart[kind] = tMs;
       }
-      const held = tMs - (this.holdStart[kind] ?? tMs);
-
-      // Promote to DRAG if held long enough.
-      if (held >= HOLD_THRESHOLDS_MS.DRAG_TRIGGER && !this.dragActive
-          && this.pinchKindHeld === 'pinch_thumb_index') {
-        this.dragActive = true;
-        this.mode = 'DRAGGING';
-        this.dragLastX = x;
-        this.dragLastY = y;
-        // MIRROR + CALIBRATION (DEC-021, TASK #v2.19): invert X (mirror) and
-        // remap (x, y) through `calibration.activeRect` to full-screen [0,1].
-        const a = this.applyAccel(x, y, tMs);
-        const m = this.mapToScreen(a.x, a.y);
-        this.api.dragStart(m.x, m.y).catch(noop);
-        // While dragging, follow cursor (throttled).
-      }
-
-      if (this.dragActive) {
-        // AC-1: emit every frame (no 30 Hz cap). lastMoveAt retained for legacy
-        // observers / tests; not used as a gate anymore.
-        this.lastMoveAt = tMs;
-        this.dragLastX = x;
-        this.dragLastY = y;
-        const a = this.applyAccel(x, y, tMs);
-        const m = this.mapToScreen(a.x, a.y);
-        this.api.moveCursor(m.x, m.y).catch(noop);
-        this.recordCursorEmit(m.x, m.y, tMs);
-      } else {
-        // Pre-click pinch: stay in CURSOR mode visually; cursor still tracks
-        // (lets the user hover-then-click). Do NOT emit click yet.
-        this.mode = 'CLICKING';
-        this.lastMoveAt = tMs;
-        const a = this.applyAccel(x, y, tMs);
-        const m = this.mapToScreen(a.x, a.y);
-        this.api.moveCursor(m.x, m.y).catch(noop);
-        this.recordCursorEmit(m.x, m.y, tMs);
-      }
+      // Pre-click pinch: stay in CLICKING; cursor continues to track.
+      this.mode = 'CLICKING';
+      this.lastMoveAt = tMs;
+      const a = this.applyAccel(x, y, tMs);
+      const m = this.mapToScreen(a.x, a.y);
+      this.api.moveCursor(m.x, m.y).catch(noop);
+      this.recordCursorEmit(m.x, m.y, tMs);
     } else {
-      // Pinch released
+      // RILASCIO candidato (label idle/open_palm/etc., non pinch).
+      // Applichiamo il debounce LEFT_PINCH_RELEASE_DEBOUNCE_MS prima di
+      // confermare il release: filtra flicker brevi causati dall'hysteresis
+      // band del classifier (PINCH_ENTER 0.05 / PINCH_EXIT 0.08), che
+      // precedentemente faceva scattare click "al primo contatto".
       if (this.pinchKindHeld !== null) {
         const kind = this.pinchKindHeld;
         const start = this.holdStart[kind] ?? tMs;
-        const held = tMs - start;
-        this.cancelPinchHold();
-        if (this.dragActive) {
-          this.dragActive = false;
-          this.dragLastX = x;
-          this.dragLastY = y;
-          this.mode = 'CURSOR';
-          const a = this.applyAccel(x, y, tMs);
-          const m = this.mapToScreen(a.x, a.y);
-          this.api.dragEnd(m.x, m.y).catch(noop);
-        } else if (held >= HOLD_THRESHOLDS_MS.CLICK_PINCH
-                   && held < HOLD_THRESHOLDS_MS.DRAG_TRIGGER) {
-          if (this.canFire('CLICK', tMs, COOLDOWNS_MS.CLICK)) {
-            this.cooldown.CLICK = tMs;
-            const button = kind === 'pinch_thumb_index' ? 'LEFT' : 'RIGHT';
-            this.api.click(button).catch(noop);
+        // Avvia il debounce window al primo frame idle.
+        if (this.rightPinchReleaseAt === null) {
+          this.rightPinchReleaseAt = tMs;
+          // NON cancellare pinchKindHeld ancora — aspettiamo il debounce.
+          // Mode resta CLICKING (cursor non ricomincia a fare cursor-pure).
+        } else if (tMs - this.rightPinchReleaseAt >= LEFT_PINCH_RELEASE_DEBOUNCE_MS) {
+          // Release CONFERMATO. heldMs = pinch duration prima del primo idle.
+          const heldMs = this.rightPinchReleaseAt - start;
+          this.cancelPinchHold();
+          this.rightPinchReleaseAt = null;
+          if (heldMs >= HOLD_THRESHOLDS_MS.CLICK_PINCH) {
+            if (this.canFire('CLICK', tMs, COOLDOWNS_MS.CLICK)) {
+              this.cooldown.CLICK = tMs;
+              const button = kind === 'pinch_thumb_index' ? 'LEFT' : 'RIGHT';
+              this.api.click(button).catch(noop);
+            }
           }
           this.mode = 'CURSOR';
-        } else {
-          // Too brief: ignore, return to CURSOR.
-          this.mode = 'CURSOR';
         }
+        // else: in debounce, suspend evaluation. Cursor non emesso.
       } else {
         // Pure cursor tracking — only when label is 'idle' (not open_palm,
         // scissors_close, etc., which are reserved for shortcuts/pulses).
@@ -1045,6 +1108,7 @@ export class IntentEmitter {
       delete this.holdStart[this.pinchKindHeld];
       this.pinchKindHeld = null;
     }
+    this.rightPinchReleaseAt = null;
   }
 
   // -------------------------------------------------------------------------
@@ -1074,41 +1138,158 @@ export class IntentEmitter {
   // Left-hand pinch CLICK (BUG-03 Round 11)
   // -------------------------------------------------------------------------
   //
-  // Mirror of the right-hand click for users that prefer (or need) to click
-  // with the left hand. Fires on the RISING edge of pinch_thumb_index /
-  // pinch_thumb_middle, debounced by COOLDOWNS_MS.CLICK. Drag/cursor are
-  // intentionally NOT supported on the left — that would conflict with
-  // existing left-hand gestures (PTT fist, swipes).
+  // Left-hand pinch FSM (BUG-04 follow-up — release-fire + hold-to-drag).
   //
-  // The caller already gates this method on:
+  // Sostituisce la rising-edge logic: il click avviene SUL RILASCIO del
+  // pinch (più affidabile contro il flicker MediaPipe). Hold prolungato
+  // (≥ LEFT_PINCH_DRAG_HOLD_MS = 1000ms) attiva il drag (mouseDown LEFT)
+  // che termina al rilascio (mouseUp LEFT). Se durante il hold appare la
+  // label `fist`, il click/drag viene CANCELLATO — l'utente sta chiudendo
+  // il pugno per la dettatura, non vuole click ambiguo.
+  //
+  // Il caller già gata questo metodo su:
   //   - right hand NOT pinching (avoids double-pinch reclaim collision)
   //   - mode != DICTATING/PAUSED
-  // We only need to handle the rising-edge + cooldown locally.
   private handleLeftClick(left: ClassifiedHand, tMs: number): void {
+    const debug = (typeof window !== 'undefined' && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ === true);
+    const label = left.label;
     const cur: 'pinch_thumb_index' | 'pinch_thumb_middle' | null =
-      left.label === 'pinch_thumb_index'
+      label === 'pinch_thumb_index'
         ? 'pinch_thumb_index'
-        : left.label === 'pinch_thumb_middle'
+        : label === 'pinch_thumb_middle'
         ? 'pinch_thumb_middle'
         : null;
-    if (cur === null) {
-      this.leftPinchLastLabel = null;
+
+    // FIST → cancella qualunque pinch pending. L'utente sta chiudendo il
+    // pugno per la dettatura: durante la transizione open_palm → fist le
+    // dita possono passare per un brief pinch_thumb_index spurio.
+    if (label === 'fist') {
+      if (this.leftPinchState === 'dragging') {
+        const c = this.lastEmittedCursorNorm();
+        this.api.dragEnd(c.x, c.y).catch(noop);
+        if (debug) console.warn(`[bug03-left-click] drag cancelled by fist`);
+      } else if (this.leftPinchState === 'down' && debug) {
+        console.warn(`[bug03-left-click] pending click cancelled by fist`);
+      }
+      this.leftPinchState = 'cancelled';
+      this.leftPinchStartedAt = null;
+      this.leftPinchKind = null;
+      this.leftPinchReleaseAt = null;
       return;
     }
-    // Rising edge only — held pinch does NOT fire repeatedly.
-    if (cur === this.leftPinchLastLabel) return;
-    this.leftPinchLastLabel = cur;
-    // Cooldown shared with right-hand CLICK to avoid double-fires when the
-    // user transitions between hands.
-    if (tMs - this.leftClickLastFireMs < COOLDOWNS_MS.CLICK) return;
-    this.leftClickLastFireMs = tMs;
-    const button = cur === 'pinch_thumb_index' ? 'LEFT' : 'RIGHT';
-    if (typeof window !== 'undefined'
-        && (window as unknown as { __HC_DEBUG__?: boolean }).__HC_DEBUG__ !== false) {
-      // eslint-disable-next-line no-console
-      console.warn(`[bug03-left-click] ${cur} → click ${button}`);
+
+    // PINCH attivo: cancella qualunque release pendente (era un flicker:
+    // l'idle che avevamo visto era nell'hysteresis band del classifier).
+    if (cur !== null) {
+      if (this.leftPinchReleaseAt !== null) {
+        if (debug) console.info(
+          `[bug03-left-click] pinch resumed during debounce (${(tMs - this.leftPinchReleaseAt) | 0}ms idle) — flicker absorbed`,
+        );
+        this.leftPinchReleaseAt = null;
+      }
+      if (this.leftPinchState === 'idle' || this.leftPinchState === 'cancelled') {
+        this.leftPinchState = 'down';
+        this.leftPinchStartedAt = tMs;
+        this.leftPinchKind = cur;
+        if (debug) console.info(`[bug03-left-click] pinch-down kind=${cur}`);
+      } else if (this.leftPinchState === 'down'
+                 && this.leftPinchKind === 'pinch_thumb_index'
+                 && this.leftPinchStartedAt !== null
+                 && tMs - this.leftPinchStartedAt >= LEFT_PINCH_DRAG_HOLD_MS) {
+        // Promote to drag: hold prolungato di pinch_thumb_index → mouseDown LEFT.
+        this.leftPinchState = 'dragging';
+        const c = this.lastEmittedCursorNorm();
+        this.api.dragStart(c.x, c.y).catch(noop);
+        if (debug) console.warn(`[bug03-left-click] DRAG START at (${c.x.toFixed(2)},${c.y.toFixed(2)})`);
+      }
+      return;
     }
-    this.api.click(button).catch(noop);
+
+    // IDLE / non-pinch / non-fist: candidato a release (in attesa di debounce).
+    if (this.leftPinchState === 'down' && this.leftPinchStartedAt !== null) {
+      // Marca il primo frame idle come inizio del debounce window.
+      if (this.leftPinchReleaseAt === null) {
+        this.leftPinchReleaseAt = tMs;
+        return; // aspetta debounce
+      }
+      // Già in debounce: vediamo se il window è scaduto.
+      if (tMs - this.leftPinchReleaseAt < LEFT_PINCH_RELEASE_DEBOUNCE_MS) {
+        return; // ancora in debounce, NON fire
+      }
+      // Release CONFERMATO. heldMs = pinch duration prima del primo idle.
+      const heldMs = this.leftPinchReleaseAt - this.leftPinchStartedAt;
+      const kind = this.leftPinchKind;
+      this.leftPinchState = 'idle';
+      this.leftPinchStartedAt = null;
+      this.leftPinchKind = null;
+      this.leftPinchReleaseAt = null;
+      if (heldMs < LEFT_PINCH_MIN_TAP_MS) {
+        if (debug) console.info(`[bug03-left-click] release confirmed but too short (${heldMs | 0}ms) — no click`);
+        return;
+      }
+      if (tMs - this.leftClickLastFireMs < LEFT_CLICK_COOLDOWN_MS) {
+        if (debug) console.info(`[bug03-left-click] click suppressed by cooldown`);
+        return;
+      }
+      this.leftClickLastFireMs = tMs;
+      const button = kind === 'pinch_thumb_index' ? 'LEFT' : 'RIGHT';
+      if (debug) console.warn(`[bug03-left-click] CLICK ${button} (held ${heldMs | 0}ms)`);
+      this.api.click(button).catch(noop);
+      return;
+    }
+
+    if (this.leftPinchState === 'dragging') {
+      // Stesso pattern debounce per il dragEnd.
+      if (this.leftPinchReleaseAt === null) {
+        this.leftPinchReleaseAt = tMs;
+        return;
+      }
+      if (tMs - this.leftPinchReleaseAt < LEFT_PINCH_RELEASE_DEBOUNCE_MS) {
+        return;
+      }
+      const c = this.lastEmittedCursorNorm();
+      this.api.dragEnd(c.x, c.y).catch(noop);
+      if (debug) console.warn(`[bug03-left-click] DRAG END`);
+      this.leftPinchState = 'idle';
+      this.leftPinchStartedAt = null;
+      this.leftPinchKind = null;
+      this.leftPinchReleaseAt = null;
+      return;
+    }
+
+    if (this.leftPinchState === 'cancelled') {
+      // Aspetta che pinch sia davvero rilasciato (gestito dal label fist sopra).
+      this.leftPinchState = 'idle';
+      this.leftPinchReleaseAt = null;
+    }
+  }
+
+  /** Helper: ritorna l'ultima posizione cursore normalizzata [0,1] usata
+   *  per dragStart/dragEnd quando il drag origina dalla mano sinistra
+   *  (la posizione del cursore è gestita dalla destra; left fa solo
+   *  toggle del mouse button). Se non c'è ancora stato un emit cursor,
+   *  fallback al centro schermo. */
+  private lastEmittedCursorNorm(): { x: number; y: number } {
+    if (this.coast !== null) {
+      return { x: this.coast.x, y: this.coast.y };
+    }
+    return { x: 0.5, y: 0.5 };
+  }
+
+  /** Reset complete dello stato left-pinch. Chiamato da `process()` quando
+   *  la mano sinistra non è visibile o quando il right hand sta pinching
+   *  (collision con reclaim gesture). Se siamo in 'dragging' prima di
+   *  resettare, emette dragEnd per non lasciare il mouse button stuck. */
+  private resetLeftPinchState(tMs: number): void {
+    void tMs;
+    if (this.leftPinchState === 'dragging') {
+      const c = this.lastEmittedCursorNorm();
+      this.api.dragEnd(c.x, c.y).catch(noop);
+    }
+    this.leftPinchState = 'idle';
+    this.leftPinchStartedAt = null;
+    this.leftPinchKind = null;
+    this.leftPinchReleaseAt = null;
   }
 
   // -------------------------------------------------------------------------

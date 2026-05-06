@@ -531,7 +531,12 @@ describe('BindingDispatcher — default-profile click dedup', () => {
     expect(exec.fn).toHaveBeenCalledTimes(1);
   });
 
-  it('click on pinch_thumb_index L is NOT deduped (only R is reserved)', () => {
+  it('click on pinch_thumb_index L IS deduped (BUG-04 follow-up: IntentEmitter is the sole click authority)', () => {
+    // BUG-04 follow-up: il dispatcher firava un click sul rising-edge
+    // (al primo contatto pollice-indice) bypassando il release-fire +
+    // debounce di handleLeftClick. Aggiunte le coppie Left a
+    // INTENT_EMITTER_CLICK_PAIRS. Ora IntentEmitter è l'autorità unica
+    // per i click pinch su entrambe le mani; il dispatcher salta.
     const profile = makeProfile([
       makeBinding({
         id: 'b1',
@@ -543,7 +548,8 @@ describe('BindingDispatcher — default-profile click dedup', () => {
     dispatcher.setProfile(profile);
     dispatcher.process([hand('Left', 'idle')], 0);
     dispatcher.process([hand('Left', 'pinch_thumb_index')], 16);
-    expect(exec.fn).toHaveBeenCalledTimes(1);
+    // Dispatcher does NOT fire — handled by IntentEmitter.
+    expect(exec.fn).not.toHaveBeenCalled();
   });
 });
 

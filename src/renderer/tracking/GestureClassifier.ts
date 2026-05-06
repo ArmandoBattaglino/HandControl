@@ -38,8 +38,18 @@ const PINCH_EXIT = 0.08;
 /** Default exit-margin between PINCH_ENTER and PINCH_EXIT. Used when callers
  *  override the enter threshold via `opts.pinchThreshold` (TASK #v2.19). */
 const PINCH_HYSTERESIS_MARGIN = 0.03;
-/** Fist tightness — fingertip<->palm-center distance / bbox-diagonal. */
-const FIST_RADIUS = 0.5;
+/** Fist tightness — fingertip<->palm-center distance / bbox-diagonal.
+ *  BUG-04 follow-up: bumped 0.5 → 0.6 perché in dogfood il classifier
+ *  perdeva il fist da angolazioni laterali della mano (le fingertip
+ *  sembrano leggermente più lontane dal palm-center quando la mano è
+ *  inclinata) → la dettatura si interrompeva mid-frase. 0.6 è ancora
+ *  ben sotto OPEN_PALM_RADIUS (0.55) — wait, sarebbe sopra. Calibriamo:
+ *  fist=tip<0.6 vs open_palm=tip>0.55 si sovrappongono nella banda
+ *  0.55-0.6, ma open_palm richiede ANCHE che tutte 4 dita siano extended,
+ *  mentre fist richiede thumb folded. Quindi la sovrapposizione è
+ *  innocua: la branch order del classifier (open_palm prima di fist)
+ *  garantisce che pose ambigue ricadano correttamente. */
+const FIST_RADIUS = 0.6;
 /** Open palm — fingertips must be farther than this multiple of bbox diagonal. */
 // Tightened from 0.45 (v0.2.0 dogfood feedback: false-positive PAUSED when hands shown naturally). See docs/plans/minimize-control-fix.md AC-1
 const OPEN_PALM_RADIUS = 0.55;

@@ -293,7 +293,7 @@ describe('SettingsV2 — mouseDetect (Blocco 1)', () => {
 describe('SettingsV2 — pttSafety (Blocco 1)', () => {
   it('exposes the documented PTT-safety defaults', () => {
     const s = defaultSettingsV2();
-    expect(s.pttSafety.maxHoldMs).toBe(10000); // BUG-03 round 6
+    expect(s.pttSafety.maxHoldMs).toBe(30000); // BUG-04 follow-up: long phrases
     expect(s.pttSafety.handLostGraceMs).toBe(500);
     expect(s.pttSafety.cursorEscapeDeltaPct).toBeCloseTo(0.1);
     expect(s.pttSafety.cursorEscapeWindowMs).toBe(500);
@@ -330,7 +330,7 @@ describe('migrateSettings — fills new Blocco 1 fields with defaults', () => {
     const v2 = migrateSettings(v1);
     expect(v2.mouseDetect.enabled).toBe(true);
     expect(v2.mouseDetect.movementThresholdPx).toBe(5);
-    expect(v2.pttSafety.maxHoldMs).toBe(10000); // BUG-03 round 6
+    expect(v2.pttSafety.maxHoldMs).toBe(30000); // BUG-04 follow-up: long phrases
     expect(v2.stateIndicator.showBanner).toBe(true);
     expect(v2.stateIndicator.miniOverlayX).toBe(-1);
   });

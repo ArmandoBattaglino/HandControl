@@ -750,6 +750,21 @@ export async function bootstrap(): Promise<void> {
     // reclaim — exactly the "stessa regressione di prima" symptom.
     if (payload.previous === 'MOUSE' && payload.source === 'HAND') {
       reducer.forceIdle(`reclaim-from-${payload.reason}`);
+      // BUG-04 follow-up — su ogni MOUSE→HAND transition, sincronizza
+      // `os.lastCursorPx` E `cursorMonitor.lastSampledPos` alla posizione
+      // attuale del cursore OS. Senza questo, il displacement check in
+      // FSMReducer.MOVE_CURSOR vedrebbe un delta enorme (vecchia posizione
+      // hand-driven pre-MOUSE vs cursore attuale post-reclaim, mosso dal
+      // mouse fisico) e flipperebbe di nuovo a MOUSE per falso positivo.
+      try {
+        const cur = screen.getCursorScreenPoint();
+        os.noteCursorPos(cur.x, cur.y);
+        cursorMonitor.noteHandControlMove(cur.x, cur.y);
+        cursorMonitor.extendSettleOnce(1500);
+      } catch {
+        // screen unavailable during teardown — extended settle below still
+        // protects against spurious re-flip until the next genuine emit.
+      }
     }
     try {
       win.webContents.send(IPC_EVENT_CHANNELS.CONTROL_SOURCE_CHANGED, payload);
@@ -792,16 +807,12 @@ export async function bootstrap(): Promise<void> {
     //      cursor-moved event from OSController and re-baselines the
     //      monitor through its existing os.onAction subscription) before
     //      the regular threshold-based detection arms again.
-    if (changed && source === 'HAND' && previousSource === 'MOUSE') {
-      try {
-        const cur = screen.getCursorScreenPoint();
-        cursorMonitor.noteHandControlMove(cur.x, cur.y);
-      } catch {
-        // screen may not be available in some teardown paths; the extended
-        // settle window below still protects against the spurious re-flip.
-      }
-      cursorMonitor.extendSettleOnce(1500);
-    }
+    // BUG-04 follow-up: la sincronizzazione `os.lastCursorPx` +
+    // `cursorMonitor` su MOUSE→HAND transition è ora centralizzata nel
+    // `controlState.on('change')` handler (sopra), così copre TUTTE le
+    // transition (RPC reclaim, displacement reverse, future) senza
+    // duplicare la logica qui.
+    void changed; void previousSource;
     return { ok: true };
   });
 
