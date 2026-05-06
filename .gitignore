@@ -39,3 +39,6 @@ coverage/
 
 # whisper.cpp prebuilt binaries (downloaded via npm run fetch-whisper-bin)
 bin/
+
+# External reference repositories (cloned for study, not part of build)
+references/
